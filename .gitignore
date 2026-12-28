@@ -1,5 +1,9 @@
 target/
 Cargo.lock.bak
 *.zip
+*.log
+run_log.txt
+stdout.txt
+stderr.txt
 installer/Output/
 packaging/linux/out/

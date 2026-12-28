@@ -194,6 +194,29 @@ impl Gfx {
         }
     }
 
+    pub fn fill_radial_gradient(
+        &self,
+        center: (f32, f32),
+        radius: (f32, f32),
+        inner_col: Color,
+        _outer_col: Color,
+    ) {
+        let rad = (radius.0 + radius.1) * 0.5;
+        self.fill_circle(center.0, center.1, rad, inner_col);
+    }
+
+    pub fn fill_linear_gradient(
+        &self,
+        r: Rect,
+        rad: f32,
+        _start_pt: (f32, f32),
+        _end_pt: (f32, f32),
+        c1: Color,
+        _c2: Color,
+    ) {
+        self.fill_rrect(r, rad, c1);
+    }
+
     pub fn text(&self, s: &str, r: Rect, f: &Font, c: Color, align: Align) {
         if s.is_empty() || c.3 <= 0.003 {
             return;
@@ -307,6 +330,10 @@ impl Gfx {
     }
 
     /// Run `f` with everything it draws rotated `deg` degrees about (cx, cy).
+    pub fn with_clip(&self, _r: Rect, f: impl FnOnce()) {
+        f();
+    }
+
     pub fn rotated(&self, cx: f32, cy: f32, deg: f32, f: impl FnOnce()) {
         self.with_transform(Transform::from_rotate_at(deg, cx, cy), f);
     }

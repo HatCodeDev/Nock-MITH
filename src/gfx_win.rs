@@ -47,6 +47,9 @@ pub struct Fonts {
     pub icon14: IDWriteTextFormat,
     pub icon18: IDWriteTextFormat,
     pub icon22: IDWriteTextFormat,
+    pub lyric_active: IDWriteTextFormat,
+    pub lyric_near: IDWriteTextFormat,
+    pub lyric_far: IDWriteTextFormat,
 }
 
 // ----------------------------------------------------------------------- Gfx
@@ -219,6 +222,35 @@ impl Gfx {
         }
     }
 
+    /// Fill a rounded rect with a horizontal 3-stop linear gradient (left -> mid -> right).
+    pub fn fill_hgradient_rrect(&self, r: Rect, rad: f32, left: Color, mid: Color, right: Color) {
+        unsafe {
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: left.d2d() },
+                D2D1_GRADIENT_STOP { position: 0.55, color: mid.d2d() },
+                D2D1_GRADIENT_STOP { position: 1.0, color: right.d2d() },
+            ];
+            if let Ok(coll) = self.rt.CreateGradientStopCollection(
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: windows_numerics::Vector2 { X: r.x, Y: r.y },
+                    endPoint: windows_numerics::Vector2 { X: r.x + r.w, Y: r.y },
+                };
+                if let Ok(lgb) = self.rt.CreateLinearGradientBrush(&props, None, &coll) {
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: r.d2d(),
+                        radiusX: rad,
+                        radiusY: rad,
+                    };
+                    self.rt.FillRoundedRectangle(&rr, &lgb);
+                }
+            }
+        }
+    }
+
     pub fn stroke_rrect(&self, r: Rect, rad: f32, c: Color, width: f32) {
         unsafe {
             self.brush.SetColor(&c.d2d());
@@ -277,6 +309,89 @@ impl Gfx {
                 radiusY: rad,
             };
             self.rt.FillEllipse(&e, &self.brush);
+        }
+    }
+
+    /// Fill an ellipse with a smooth radial gradient (center -> edge).
+    pub fn fill_radial_gradient(
+        &self,
+        center: (f32, f32),
+        radius: (f32, f32),
+        inner_col: Color,
+        outer_col: Color,
+    ) {
+        unsafe {
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: inner_col.d2d(),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: outer_col.d2d(),
+                },
+            ];
+            let Ok(stop_coll) = self.rt.CreateGradientStopCollection(
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) else { return };
+
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: windows_numerics::Vector2 { X: center.0, Y: center.1 },
+                gradientOriginOffset: windows_numerics::Vector2 { X: 0.0, Y: 0.0 },
+                radiusX: radius.0,
+                radiusY: radius.1,
+            };
+
+            let Ok(brush) = self.rt.CreateRadialGradientBrush(&props, None, &stop_coll) else { return };
+            let e = D2D1_ELLIPSE {
+                point: windows_numerics::Vector2 { X: center.0, Y: center.1 },
+                radiusX: radius.0,
+                radiusY: radius.1,
+            };
+            self.rt.FillEllipse(&e, &brush);
+        }
+    }
+
+    /// Fill a rounded rect with a linear gradient.
+    pub fn fill_linear_gradient(
+        &self,
+        r: Rect,
+        rad: f32,
+        start_pt: (f32, f32),
+        end_pt: (f32, f32),
+        c1: Color,
+        c2: Color,
+    ) {
+        unsafe {
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: c1.d2d(),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: c2.d2d(),
+                },
+            ];
+            let Ok(stop_coll) = self.rt.CreateGradientStopCollection(
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) else { return };
+
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: windows_numerics::Vector2 { X: start_pt.0, Y: start_pt.1 },
+                endPoint: windows_numerics::Vector2 { X: end_pt.0, Y: end_pt.1 },
+            };
+            let Ok(brush) = self.rt.CreateLinearGradientBrush(&props, None, &stop_coll) else { return };
+            let rr = D2D1_ROUNDED_RECT {
+                rect: r.d2d(),
+                radiusX: rad,
+                radiusY: rad,
+            };
+            self.rt.FillRoundedRectangle(&rr, &brush);
         }
     }
 
@@ -342,6 +457,44 @@ impl Gfx {
         }
     }
 
+    /// Fill a rounded rect with a bitmap using aspect-fill ("cover") scaling,
+    /// centered inside `r` so square album art never stretches in wide panels.
+    pub fn draw_bitmap_cover(&self, bmp: &ID2D1Bitmap, r: Rect, rad: f32, alpha: f32) {
+        unsafe {
+            let size = bmp.GetSize();
+            if size.width <= 0.0 || size.height <= 0.0 || r.w <= 0.0 || r.h <= 0.0 {
+                return;
+            }
+            let props = D2D1_BITMAP_BRUSH_PROPERTIES {
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+            };
+            if let Ok(bb) = self.rt.CreateBitmapBrush(bmp, Some(&props), None) {
+                let scale = (r.w / size.width).max(r.h / size.height);
+                let draw_w = size.width * scale;
+                let draw_h = size.height * scale;
+                let ox = r.x + (r.w - draw_w) * 0.5;
+                let oy = r.y + (r.h - draw_h) * 0.5;
+                bb.SetTransform(&Matrix3x2 {
+                    M11: scale,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: scale,
+                    M31: ox,
+                    M32: oy,
+                });
+                bb.SetOpacity(alpha.clamp(0.0, 1.0));
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: r.d2d(),
+                    radiusX: rad,
+                    radiusY: rad,
+                };
+                self.rt.FillRoundedRectangle(&rr, &bb);
+            }
+        }
+    }
+
     /// The current drawing transform, so helpers can nest and always put it back.
     fn transform(&self) -> Matrix3x2 {
         let mut m = Matrix3x2::identity();
@@ -381,6 +534,16 @@ impl Gfx {
     }
 
     /// Run `f` with everything it draws rotated `deg` degrees about (cx, cy).
+    pub fn with_clip(&self, r: Rect, f: impl FnOnce()) {
+        unsafe {
+            self.rt.PushAxisAlignedClip(&r.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        f();
+        unsafe {
+            self.rt.PopAxisAlignedClip();
+        }
+    }
+
     pub fn rotated(&self, cx: f32, cy: f32, deg: f32, f: impl FnOnce()) {
         let (sn, cs) = deg.to_radians().sin_cos();
         self.with_transform(
@@ -401,6 +564,14 @@ impl Gfx {
     /// Decode encoded image bytes (jpeg/png/...) into a GPU-less D2D bitmap and
     /// also return the average colour (cheap 8x8 downscale) for accent tinting.
     pub fn decode_image(&self, bytes: &[u8]) -> Result<(ID2D1Bitmap, Color)> {
+        let (bmp, _blur, col) = self.decode_image_with_blur(bytes)?;
+        Ok((bmp, col))
+    }
+
+    /// Decode image bytes into `(sharp_bmp, gaussian_blurred_bg_bmp, avg_color)`.
+    /// The blurred bitmap is a 48x48 3-pass Gaussian-blurred, luminance-normalized
+    /// version for smooth full-notch backdrops without pixelation or ghosting.
+    pub fn decode_image_with_blur(&self, bytes: &[u8]) -> Result<(ID2D1Bitmap, ID2D1Bitmap, Color)> {
         unsafe {
             let stream = SHCreateMemStream(Some(bytes)).ok_or_else(|| Error::from(E_FAIL))?;
             let dec = self.wic.CreateDecoderFromStream(
@@ -420,6 +591,7 @@ impl Gfx {
             )?;
             let bmp = self.rt.CreateBitmapFromWicBitmap(&conv, None)?;
 
+            // 8x8 downscale for average accent color
             let sc = self.wic.CreateBitmapScaler()?;
             sc.Initialize(&conv, 8, 8, WICBitmapInterpolationModeFant)?;
             let mut px = [0u8; 8 * 8 * 4];
@@ -428,7 +600,6 @@ impl Gfx {
             for p in px.chunks_exact(4) {
                 if p[3] > 8 {
                     let a = p[3] as f32 / 255.0;
-                    // premultiplied -> straight
                     b += p[0] as f32 / 255.0 / a;
                     g += p[1] as f32 / 255.0 / a;
                     r += p[2] as f32 / 255.0 / a;
@@ -440,7 +611,47 @@ impl Gfx {
             } else {
                 Color(0.4, 0.6, 1.0, 1.0)
             };
-            Ok((bmp, col))
+
+            // 48x48 downscale + 3-pass separable blur for silky-smooth backdrop
+            const BW: usize = 48;
+            const BH: usize = 48;
+            let sc_bg = self.wic.CreateBitmapScaler()?;
+            sc_bg.Initialize(&conv, BW as u32, BH as u32, WICBitmapInterpolationModeFant)?;
+            let mut bg_px = vec![0u8; BW * BH * 4];
+            sc_bg.CopyPixels(std::ptr::null(), (BW * 4) as u32, &mut bg_px)?;
+            gaussian_blur_pbgra(&mut bg_px, BW, BH, 5, 3);
+
+            // Normalize brightness on very light covers so white lyrics never lose contrast
+            let mut lum_sum = 0.0f32;
+            for p in bg_px.chunks_exact(4) {
+                lum_sum += (0.299 * p[2] as f32 + 0.587 * p[1] as f32 + 0.114 * p[0] as f32) / 255.0;
+            }
+            let avg_lum = lum_sum / (BW * BH) as f32;
+            if avg_lum > 0.45 {
+                let scale = (0.45 / avg_lum).clamp(0.35, 1.0);
+                for p in bg_px.chunks_exact_mut(4) {
+                    p[0] = (p[0] as f32 * scale) as u8;
+                    p[1] = (p[1] as f32 * scale) as u8;
+                    p[2] = (p[2] as f32 * scale) as u8;
+                }
+            }
+
+            let bmp_props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            let blur_bmp = self.rt.CreateBitmap(
+                D2D_SIZE_U { width: BW as u32, height: BH as u32 },
+                Some(bg_px.as_ptr() as *const _),
+                (BW * 4) as u32,
+                &bmp_props,
+            )?;
+
+            Ok((bmp, blur_bmp, col))
         }
     }
 
@@ -472,7 +683,82 @@ impl Drop for Gfx {
     }
 }
 
+fn gaussian_blur_pbgra(buf: &mut [u8], w: usize, h: usize, radius: usize, passes: usize) {
+    let mut tmp = vec![0u8; w * h * 4];
+    let r = radius as isize;
+    let diam = (r * 2 + 1) as u32;
+    for _ in 0..passes {
+        // Horizontal pass: buf -> tmp
+        for y in 0..h {
+            for x in 0..w {
+                let (mut b, mut g, mut cr, mut a) = (0u32, 0u32, 0u32, 0u32);
+                for dx in -r..=r {
+                    let sx = (x as isize + dx).clamp(0, w as isize - 1) as usize;
+                    let idx = (y * w + sx) * 4;
+                    b += buf[idx] as u32;
+                    g += buf[idx + 1] as u32;
+                    cr += buf[idx + 2] as u32;
+                    a += buf[idx + 3] as u32;
+                }
+                let out = (y * w + x) * 4;
+                tmp[out] = (b / diam) as u8;
+                tmp[out + 1] = (g / diam) as u8;
+                tmp[out + 2] = (cr / diam) as u8;
+                tmp[out + 3] = (a / diam) as u8;
+            }
+        }
+        // Vertical pass: tmp -> buf
+        for y in 0..h {
+            for x in 0..w {
+                let (mut b, mut g, mut cr, mut a) = (0u32, 0u32, 0u32, 0u32);
+                for dy in -r..=r {
+                    let sy = (y as isize + dy).clamp(0, h as isize - 1) as usize;
+                    let idx = (sy * w + x) * 4;
+                    b += tmp[idx] as u32;
+                    g += tmp[idx + 1] as u32;
+                    cr += tmp[idx + 2] as u32;
+                    a += tmp[idx + 3] as u32;
+                }
+                let out = (y * w + x) * 4;
+                buf[out] = (b / diam) as u8;
+                buf[out + 1] = (g / diam) as u8;
+                buf[out + 2] = (cr / diam) as u8;
+                buf[out + 3] = (a / diam) as u8;
+            }
+        }
+    }
+}
+
 // -------------------------------------------------------------------- fonts
+
+fn load_plus_jakarta_collection(dw: &IDWriteFactory) -> Option<IDWriteFontCollection> {
+    static FONT_400: &[u8] = include_bytes!("fonts/PlusJakartaSans_400.ttf");
+    static FONT_600: &[u8] = include_bytes!("fonts/PlusJakartaSans_600.ttf");
+    static FONT_700: &[u8] = include_bytes!("fonts/PlusJakartaSans_700.ttf");
+
+    unsafe {
+        let dw5: IDWriteFactory5 = dw.cast().ok()?;
+        let loader: IDWriteInMemoryFontFileLoader = dw5.CreateInMemoryFontFileLoader().ok()?;
+        let file_loader: IDWriteFontFileLoader = loader.cast().ok()?;
+        let _ = dw5.RegisterFontFileLoader(&file_loader);
+
+        let builder: IDWriteFontSetBuilder1 = dw5.CreateFontSetBuilder().ok()?;
+        for bytes in [FONT_400, FONT_600, FONT_700] {
+            let ff = loader
+                .CreateInMemoryFontFileReference(
+                    dw,
+                    bytes.as_ptr() as *const _,
+                    bytes.len() as u32,
+                    None,
+                )
+                .ok()?;
+            builder.AddFontFile(&ff).ok()?;
+        }
+        let set = builder.CreateFontSet().ok()?;
+        let coll1 = dw5.CreateFontCollectionFromFontSet(&set).ok()?;
+        coll1.cast().ok()
+    }
+}
 
 fn make_fonts(dw: &IDWriteFactory) -> Result<Fonts> {
     unsafe {
@@ -481,30 +767,42 @@ fn make_fonts(dw: &IDWriteFactory) -> Result<Fonts> {
         } else {
             w!("Segoe MDL2 Assets")
         };
-        let text =
-            |family: PCWSTR, weight: DWRITE_FONT_WEIGHT, size: f32| -> Result<IDWriteTextFormat> {
-                let f = dw.CreateTextFormat(
-                    family,
-                    None,
-                    weight,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    size,
-                    w!("en-us"),
-                )?;
-                f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-                f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                let trim = DWRITE_TRIMMING {
-                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                    delimiter: 0,
-                    delimiterCount: 0,
-                };
-                if let Ok(sign) = dw.CreateEllipsisTrimmingSign(&f) {
-                    let _ = f.SetTrimming(&trim, &sign);
-                }
-                Ok(f)
+        let text_with_coll = |family: PCWSTR,
+                              coll: Option<&IDWriteFontCollection>,
+                              weight: DWRITE_FONT_WEIGHT,
+                              size: f32|
+         -> Result<IDWriteTextFormat> {
+            let f = dw.CreateTextFormat(
+                family,
+                coll,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("en-us"),
+            )?;
+            f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            let trim = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
             };
+            if let Ok(sign) = dw.CreateEllipsisTrimmingSign(&f) {
+                let _ = f.SetTrimming(&trim, &sign);
+            }
+            Ok(f)
+        };
+        let text = |family: PCWSTR, weight: DWRITE_FONT_WEIGHT, size: f32| {
+            text_with_coll(family, None, weight, size)
+        };
         let ui = w!("Segoe UI");
+        let pjs_coll = load_plus_jakarta_collection(dw);
+        let (lyric_family, lyric_coll) = if pjs_coll.is_some() {
+            (w!("Plus Jakarta Sans"), pjs_coll.as_ref())
+        } else {
+            (ui, None)
+        };
         Ok(Fonts {
             title: text(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 17.0)?,
             body: text(ui, DWRITE_FONT_WEIGHT_NORMAL, 14.0)?,
@@ -515,6 +813,9 @@ fn make_fonts(dw: &IDWriteFactory) -> Result<Fonts> {
             icon14: text(icon_family, DWRITE_FONT_WEIGHT_NORMAL, 14.0)?,
             icon18: text(icon_family, DWRITE_FONT_WEIGHT_NORMAL, 18.0)?,
             icon22: text(icon_family, DWRITE_FONT_WEIGHT_NORMAL, 22.0)?,
+            lyric_active: text_with_coll(lyric_family, lyric_coll, DWRITE_FONT_WEIGHT_BOLD, 17.5)?,
+            lyric_near: text_with_coll(lyric_family, lyric_coll, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.5)?,
+            lyric_far: text_with_coll(lyric_family, lyric_coll, DWRITE_FONT_WEIGHT_NORMAL, 12.0)?,
         })
     }
 }

@@ -23,23 +23,13 @@ pub(crate) struct Theme {
     pub hover: Color,
 }
 
-pub(crate) fn theme(light: bool) -> Theme {
-    if light {
-        Theme {
-            bg: Color(0.96, 0.96, 0.97, 0.66),
-            line: Color(0.0, 0.0, 0.0, 0.14),
-            t1: Color(0.07, 0.07, 0.08, 0.96),
-            t2: Color(0.07, 0.07, 0.08, 0.50),
-            hover: Color(0.0, 0.0, 0.0, 0.10),
-        }
-    } else {
-        Theme {
-            bg: Color(0.05, 0.05, 0.06, 0.62),
-            line: Color(1.0, 1.0, 1.0, 0.10),
-            t1: Color::white(0.96),
-            t2: Color::white(0.55),
-            hover: Color::white(0.16),
-        }
+pub(crate) fn theme(_light: bool) -> Theme {
+    Theme {
+        bg: Color(0.0, 0.0, 0.0, 1.0),
+        line: Color(0.10, 0.10, 0.10, 1.0),
+        t1: Color::white(0.96),
+        t2: Color::white(0.45),
+        hover: Color::white(0.16),
     }
 }
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -52,6 +42,8 @@ pub enum BarAct {
     Brightness,
     Battery,
     Clock,
+    SpotifyLike,
+    SpotifyConnect,
 }
 
 pub struct Bar {
@@ -244,8 +236,29 @@ impl App {
         }
         let mut hits: Vec<(Rect, BarAct)> = Vec::new();
         let th = theme(bar.light);
-        g.fill_rrect(Rect::new(0.0, 0.0, w, BAR_H), 0.0, th.bg);
-        g.fill_rrect(Rect::new(0.0, BAR_H - 1.0, w, 1.0), 0.0, th.line);
+        let bar_h = ph as f32 / scale;
+        let bar_r = Rect::new(0.0, 0.0, w, bar_h);
+        g.fill_linear_gradient(
+            bar_r,
+            0.0,
+            (w * 0.5, 0.0),
+            (w * 0.5, bar_h),
+            Color(0.055, 0.065, 0.088, 1.0),
+            Color(0.038, 0.045, 0.062, 1.0),
+        );
+        if self.mstate.has_track() {
+            g.fill_radial_gradient(
+                (w * 0.5, 0.0),
+                ((w * 0.28).max(180.0), bar_h * 1.5),
+                self.accent.fade(0.10),
+                Color(0.0, 0.0, 0.0, 0.0),
+            );
+        }
+        g.fill_rrect(
+            Rect::new(0.0, bar_h - 1.0, w, 1.0),
+            0.0,
+            Color::white(0.07),
+        );
 
         // left: app name (kept clear of the notch in the middle)
         let name_w = (w / 2.0 - 170.0).max(40.0);
@@ -334,7 +347,7 @@ impl App {
             } else if pct <= 20 {
                 Color(1.0, 0.45, 0.4, 1.0)
             } else {
-                th.t1
+                th.t2
             };
             g.icon('\u{E83F}', Rect::new(r.x + 4.0, r.y, 20.0, r.h), &f.icon14, col);
             g.text(
@@ -383,6 +396,33 @@ impl App {
             }
             g.icon(glyph, r, &f.icon14, col);
             hits.push((r, act));
+        }
+
+        if self.mstate.has_track() && self.mstate.app.to_lowercase().contains("spotify") {
+            let r = item(30.0);
+            draw_hover(g, th.hover, r, is_hot(BarAct::SpotifyLike));
+            let is_liked = self.spotify_state.liked;
+            let glyph = if is_liked { '\u{EB52}' } else { '\u{EB51}' };
+            let col = if is_liked {
+                Color(0.11, 0.84, 0.38, 1.0)
+            } else {
+                th.t2
+            };
+            g.icon(glyph, r, &f.icon14, col);
+            hits.push((r, BarAct::SpotifyLike));
+        }
+
+        if self.spotify_state.authenticated && self.spotify_state.is_remote && !self.spotify_state.active_device_name.is_empty() {
+            let r = item(30.0);
+            draw_hover(g, th.hover, r, is_hot(BarAct::SpotifyConnect));
+            let dev_glyph = match self.spotify_state.active_device_type.to_lowercase().as_str() {
+                "tv" => '\u{E7F5}',
+                "smartphone" => '\u{E8EA}',
+                "speaker" => '\u{E7F5}',
+                _ => '\u{E7F8}',
+            };
+            g.icon(dev_glyph, r, &f.icon14, Color(0.11, 0.84, 0.38, 1.0));
+            hits.push((r, BarAct::SpotifyConnect));
         }
 
         if let Some((cpu, mem)) = stats {
@@ -477,6 +517,19 @@ impl App {
     }
 
     fn bar_click(&mut self, act: BarAct, anchor: i32) {
+        if act == BarAct::SpotifyLike {
+            self.spotify_state.liked = !self.spotify_state.liked;
+            self.render();
+            self.render_bar();
+            let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::ToggleLike);
+            return;
+        }
+        if act == BarAct::SpotifyConnect {
+            self.select_page(crate::app::Page::Media);
+            self.spotify_view = crate::app::SpotifyView::Connect;
+            self.set_expanded(true);
+            return;
+        }
         self.open_pop(act, anchor);
     }
 }

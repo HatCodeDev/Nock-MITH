@@ -43,6 +43,15 @@ fn main() -> Result<()> {
     // harmless so Snipping Tool & co. never keep the project folder locked.
     let _ = std::env::set_current_dir(store::data_dir());
     unsafe {
+        #[link(name = "user32")]
+        extern "system" {
+            fn OpenDesktopW(pdesktop: PCWSTR, dwflags: u32, finherit: BOOL, dwdesiredaccess: u32) -> isize;
+            fn SetThreadDesktop(hdesktop: isize) -> BOOL;
+        }
+        let desk = OpenDesktopW(w!("Default"), 0, BOOL(0), 0x01FF);
+        if desk != 0 {
+            let _ = SetThreadDesktop(desk);
+        }
         // one instance only
         let _single = CreateMutexW(None, true, w!("Local\\NockSingleInstance"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -189,9 +198,9 @@ fn main() -> Result<()> {
 
         if let Some(a) = app() {
             sys::watch_foreground_location(a.hwnd);
+            a.sync_bar();
             a.on_foreground();
             a.update_reserve();
-            a.sync_bar();
             a.load_brightness_once();
             a.on_media(); // pick up anything the media thread already found
             a.render();
@@ -242,12 +251,15 @@ fn on_update(hwnd: HWND, code: usize) {
     }
 }
 
+pub const WM_APPBAR: u32 = WM_USER + 200;
+
 fn quit_now(hwnd: HWND) -> ! {
     unsafe {
         remove_tray(hwnd);
         let _ = RemoveClipboardFormatListener(hwnd);
         let _ = UnregisterHotKey(Some(hwnd), 1);
         let _ = UnregisterHotKey(Some(hwnd), 2);
+        sys::reserve_top(hwnd, &RECT::default(), 0);
         let _ = TerminateProcess(GetCurrentProcess(), 0);
     }
     std::process::exit(0)
@@ -322,6 +334,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             sys::reserve_top(hwnd, &RECT::default(), 0);
             PostQuitMessage(0)
         }
+        m if m == WM_APPBAR => {}
         m if m == app::WM_FRAME => a.on_frame(),
         m if m == media::WM_MEDIA => a.on_media(),
         m if m == radio::WM_RADIO => a.on_radio(),

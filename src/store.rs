@@ -107,9 +107,9 @@ clock_24h=0
 reserve_space=0
 top_bar=1
 # buddy: 0 = off, 2 = cat, 5 = robot, 6 = ronin, 7 = courier, 8 = necromancer (1, 3 and 4 were retired and now give the robot)
-buddy=5
+buddy=0
 # fight scenes now and then (needs a buddy): 1 = on
-scenes=1
+scenes=0
 # average minutes between scenes (1 to 60)
 scene_min=5
 # CPU and memory read-out on the top bar: 1 = on
@@ -174,8 +174,8 @@ pub fn load_config() -> Config {
         clock_24h: false,
         reserve_space: false,
         top_bar: true,
-        buddy: 5,
-        scenes: true,
+        buddy: 0,
+        scenes: false,
         scene_min: 5,
         stats: false,
         clock_style: 0,

@@ -1,13 +1,72 @@
 <p align="center"><img src="assets/icon256.png" width="96" alt="Nock"></p>
 
-<h1 align="center">Nock</h1>
+<h1 align="center">Nock — MITH Edition</h1>
 
-<p align="center">A tiny, native <b>notch</b> and <b>top bar</b> made for Windows.<br>
-Written in Rust. No webview, no framework, no runtime. One small <code>.exe</code>, or a tiny installer.</p>
+<p align="center">Notch y barra superior nativa para Windows escrita en Rust.<br>
+Sin webview ni runtimes pesados: un único <code>.exe</code> con Spotify OAuth + letras sincronizadas (Plus Jakarta Sans + fondo dinámico).</p>
+
+---
+
+## Guía de desarrollo y colaboración (Nock-MITH)
+
+### 1. Requisitos para desarrollar en Windows
+1. **Git:** [git-scm.com](https://git-scm.com/download/win)
+2. **Visual Studio Build Tools (C++ / Windows SDK):** instalá [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) marcando la carga **Desarrollo para el escritorio con C++** (incluye el linker MSVC y el Windows 10/11 SDK necesarios para `windows-rs`).
+3. **Rust (`rustup`):** instalá desde [rustup.rs](https://rustup.rs/) con el toolchain estable por defecto (`stable-x86_64-pc-windows-msvc`).
+4. **Windows 10/11 con `curl.exe`:** viene preinstalado en `System32` (usado para Spotify API y LRCLIB).
+5. **Spotify (para pruebas):** tu correo de Spotify debe estar agregado en **Spotify Developer Dashboard → Settings → User Management** para poder autorizar la app.
+
+### 2. Clonar y compilar en local
+```powershell
+git clone https://github.com/HatCodeDev/Nock-MITH.git
+cd Nock-MITH
+
+# Compilar versión de desarrollo o release
+cargo check
+cargo test
+cargo build --release
+```
+El ejecutable queda en `target\release\nock.exe`.
+> **Nota sobre Windows Defender:** al ser un `.exe` sin firma digital, Windows Defender puede marcarlo como falso positivo al compilarlo o moverlo. Agregá la carpeta `target\release` (o la carpeta fija donde guardes `nock.exe`) a **Seguridad de Windows → Exclusiones**.
+
+### 3. Flujo de trabajo con ramas y Pull Requests
+La rama `main` está protegida: **nadie sube commits directos a `main`** y todo cambio requiere revisión y aprobación de **@HatCodeDev** (`CODEOWNERS`).
+
+1. **Actualizá `main` antes de empezar:**
+   ```powershell
+   git checkout main
+   git pull origin main
+   ```
+2. **Creá una rama nueva para tu cambio:**
+   ```powershell
+   git checkout -b feature/nombre-del-cambio   # o fix/nombre-del-fix
+   ```
+3. **Probá y verificá que compile limpio:**
+   ```powershell
+   cargo test
+   cargo build --release
+   ```
+4. **Subí tu rama y abrí un Pull Request hacia `main`:**
+   ```powershell
+   git add .
+   git commit -m "feat: descripción breve del cambio"
+   git push -u origin feature/nombre-del-cambio
+   ```
+   Luego entrá a GitHub y creá el **Pull Request** contra `main`. Una vez que `@HatCodeDev` lo apruebe y haga merge, GitHub Actions compila el `.exe` automáticamente.
+
+### 4. Ejecutables listos (CI & Releases)
+- **Por cada merge/PR a `main`:** entrá a la pestaña **Actions → CI** y descargá el artefacto `nock-windows` (trae `nock.exe` y `NockSetup-...exe`).
+- **Para publicar un Release oficial:**
+  ```powershell
+  git tag v0.13.1-mith
+  git push origin v0.13.1-mith
+  ```
+  El workflow `Release` genera automáticamente `Nock-portable-<version>.exe` y `NockSetup-<version>.exe` en la pestaña **Releases**.
+
+---
 
 <p align="center">
-<a href="https://github.com/Akhilesh-Varute/Nock/actions/workflows/ci.yml"><img src="https://github.com/Akhilesh-Varute/Nock/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-<a href="https://github.com/Akhilesh-Varute/Nock/releases/latest"><img src="https://img.shields.io/github/v/release/Akhilesh-Varute/Nock" alt="Latest release"></a>
+<a href="https://github.com/HatCodeDev/Nock-MITH/actions/workflows/ci.yml"><img src="https://github.com/HatCodeDev/Nock-MITH/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-blue" alt="Windows 10/11">
 <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT">
 </p>

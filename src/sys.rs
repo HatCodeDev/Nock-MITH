@@ -1043,6 +1043,7 @@ pub fn reserve_top(hwnd: HWND, mon: &RECT, height_px: i32) {
     const ABM_REMOVE: u32 = 1;
     const ABM_SETPOS: u32 = 3;
     const ABE_TOP: u32 = 1;
+
     thread_local! {
         static REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }

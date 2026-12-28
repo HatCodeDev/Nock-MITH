@@ -6,6 +6,8 @@ use crate::app::*;
 use crate::gfx::*;
 use crate::store::{clip_kind_of, preview, ClipKind};
 use crate::sys;
+use crate::media::MediaState;
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
 const BLACK: Color = Color(0.0, 0.0, 0.0, 1.0);
 const T1: Color = Color::white(0.96);
@@ -28,16 +30,82 @@ pub fn draw(a: &App, w: f32, h: f32, hits: &mut Vec<Hit>) {
     let beat = a.beat_factor();
     let inset = (a.squish * a.squish * 3.0).max(beat * 2.0);
     let body = Rect::new(inset, -rad, w - 2.0 * inset, h + rad - inset);
-    g.fill_rrect(body, rad, BLACK);
+    // Ambient soft drop shadow (simulating depth over split-screen windows)
+    if t > 0.05 {
+        let shadow_a = (0.24 * t).min(0.24);
+        g.fill_rrect(
+            Rect::new(body.x - 4.0, body.y + 3.0, body.w + 8.0, body.h + 6.0),
+            rad + 3.0,
+            Color(0.0, 0.0, 0.0, shadow_a * 0.45),
+        );
+        g.fill_rrect(
+            Rect::new(body.x - 1.5, body.y + 1.5, body.w + 3.0, body.h + 3.0),
+            rad + 1.5,
+            Color(0.0, 0.0, 0.0, shadow_a),
+        );
+    }
+
+    // Mica Obsidian Body Gradient: rich dark depth instead of dead #000000
+    let (top_col, bot_col) = if t > 0.05 {
+        (
+            Color(0.048, 0.056, 0.075, 1.0),
+            Color(0.022, 0.026, 0.035, 1.0),
+        )
+    } else {
+        (
+            Color(0.035, 0.040, 0.054, 1.0),
+            Color(0.016, 0.019, 0.028, 1.0),
+        )
+    };
+    g.fill_linear_gradient(
+        body,
+        rad,
+        (body.cx(), body.y),
+        (body.cx(), body.y + body.h),
+        top_col,
+        bot_col,
+    );
+
+    // Full-notch minimalist album-art backdrop on Media tab (48x48 Gaussian-blurred & normalized)
+    if t > 0.15 && a.page == Page::Media && a.mstate.has_track() {
+        if let Some(bmp) = &a.art_blur {
+            let fade_t = ((t - 0.15) / 0.85).clamp(0.0, 1.0);
+            g.draw_bitmap_cover(bmp, body, rad, 0.56 * fade_t);
+            g.fill_hgradient_rrect(
+                body,
+                rad,
+                Color(0.03, 0.03, 0.04, 0.88 * fade_t),
+                Color(0.03, 0.03, 0.04, 0.70 * fade_t),
+                Color(0.03, 0.03, 0.04, 0.44 * fade_t),
+            );
+        }
+    }
+
+    // Dynamic Bioluminescent Ambient Radial Glow (from active Spotify/Media track)
+    if a.mstate.has_track() {
+        let glow_strength = (0.05 + 0.12 * t).min(0.18);
+        g.fill_radial_gradient(
+            (body.cx(), body.y + body.h),
+            (body.w * 0.55, (body.h * 0.70).max(30.0)),
+            a.accent.fade(glow_strength),
+            Color(0.0, 0.0, 0.0, 0.0),
+        );
+    }
+
+    // Dual-Rim Stroke: crisp top/side edge highlight
+    let stroke_col = Color::white(0.10 + 0.05 * t);
     g.stroke_rrect(
         Rect::new(body.x + 0.5, -rad, body.w - 1.0, body.h - 0.5),
         rad,
-        Color::white(0.10),
+        stroke_col,
         1.0,
     );
-    if t > 0.05 && a.page == Page::Media && a.mstate.has_track() {
-        // the panel takes a warm tint from the album art
-        g.fill_rrect(body, rad, a.accent.fade(0.10 * t));
+
+    // Accent bottom lip highlight when playing music
+    if t > 0.10 && a.page == Page::Media && a.mstate.has_track() {
+        let lip_w = (body.w * 0.42).min(220.0);
+        let lip_r = Rect::new(body.cx() - lip_w / 2.0, body.y + body.h - 1.5, lip_w, 1.5);
+        g.fill_rrect(lip_r, 1.0, a.accent.fade(0.40 * t));
     }
     if beat > 0.01 {
         g.stroke_rrect(body, rad, Color(1.0, 0.4, 0.5, 0.85 * beat), 2.5);
@@ -391,7 +459,16 @@ pub fn squash(jiggle: f32) -> (f32, f32) {
     (a.0 + (b.0 - a.0) * k, a.1 + (b.1 - a.1) * k)
 }
 
-const TAB_LABELS: [&str; 9] = ["Media", "Controls", "Today", "Stats", "Clipboard", "Shelf", "Apps", "Games", "Power"];
+const TAB_LABELS: [&str; 8] = [
+    "Media",
+    "Apps",
+    "Shelf",
+    "Clipboard",
+    "Today",
+    "Stats",
+    "Controls",
+    "Power",
+];
 
 /// Where each tab sits in the top row, in the same order as `PAGES`.
 pub fn tab_rects() -> Vec<Rect> {
@@ -493,148 +570,14 @@ fn draw_expanded(a: &App, ca: f32, hits: &mut Vec<Hit>) {
 // ----------------------------------------------------------------- media ----
 
 fn page_media(a: &App, ca: f32, hits: &mut Vec<Hit>) {
-    let g = &a.gfx;
-    let f = &g.fonts;
-    // a Previous / Next press that is still loading: keep showing the old track
     let loading = a.skip_loading();
     let m = loading.map_or(&a.mstate, |s| &s.snap);
     let art = loading.map_or(&a.art, |s| &s.art);
 
-    if !m.has_track() {
-        g.icon(
-            '\u{E768}',
-            Rect::new(0.0, 56.0, EXP_W, 40.0),
-            &f.icon22,
-            T3.fade(ca),
-        );
-        g.text(
-            "Nothing playing",
-            Rect::new(0.0, 98.0, EXP_W, 24.0),
-            &f.body,
-            T2.fade(ca),
-            Align::Center,
-        );
-        g.text(
-            "Start music or a video and it shows up here",
-            Rect::new(0.0, 122.0, EXP_W, 20.0),
-            &f.small,
-            T3.fade(ca),
-            Align::Center,
-        );
-        return;
-    }
-
-    // artwork
-    let ar = Rect::new(28.0, 22.0, 132.0, 132.0);
-    match art {
-        Some(bmp) => g.draw_bitmap(bmp, ar, 16.0, ca),
-        None => {
-            g.fill_rrect(ar, 16.0, Color::white(0.10 * ca));
-            g.text("\u{266A}", ar, &f.big, T3.fade(ca), Align::Center);
-        }
-    }
-    if loading.is_some() {
-        g.fill_rrect(ar, 16.0, Color(0.0, 0.0, 0.0, 0.5 * ca));
-        spinner(g, ar.cx(), ar.cy(), 18.0, a.spin_t, a.accent, ca);
-    }
-
-    let tx = 182.0;
-    let tw = EXP_W - tx - 56.0;
-    let title = if m.title.is_empty() {
-        "Unknown title"
-    } else {
-        &m.title
-    };
-    g.text(
-        title,
-        Rect::new(tx, 22.0, tw, 26.0),
-        &f.title,
-        T1.fade(ca),
-        Align::Left,
-    );
-    let sub = match loading {
-        Some(s) if s.next => "Loading next track\u{2026}",
-        Some(_) => "Loading previous track\u{2026}",
-        None if m.artist.is_empty() => &m.album,
-        None => &m.artist,
-    };
-    g.text(
-        sub,
-        Rect::new(tx, 49.0, tw, 22.0),
-        &f.body,
-        (if loading.is_some() { a.accent } else { T2 }).fade(ca),
-        Align::Left,
-    );
-    if !m.app.is_empty() {
-        g.text(
-            &m.app,
-            Rect::new(tx, 72.0, tw, 18.0),
-            &f.tiny,
-            T3.fade(ca),
-            Align::Left,
-        );
-    }
-
-    // progress
-    let (pos, dur) = if loading.is_some() { (0.0, 0.0) } else { m.progress(sys::filetime_now()) };
-    let frac = match a.seek_frac {
-        Some(fr) => fr,
-        None if dur > 0.0 => (pos / dur) as f32,
-        None => 0.0,
-    };
-    let shown = if a.seek_frac.is_some() {
-        frac as f64 * dur
-    } else {
-        pos
-    };
-    let bar = Rect::new(tx, 104.0, EXP_W - tx - 28.0, 18.0);
-    slider(a, bar, frac, Act::Seek, a.accent, ca, hits, dur > 0.0 && m.can_seek);
-    g.text(
-        &fmt_time(shown),
-        Rect::new(tx, 122.0, 70.0, 16.0),
-        &f.tiny,
-        T3.fade(ca),
-        Align::Left,
-    );
-    if dur > 0.0 {
-        g.text(
-            &fmt_time(dur),
-            Rect::new(bar.x + bar.w - 70.0, 122.0, 70.0, 16.0),
-            &f.tiny,
-            T3.fade(ca),
-            Align::Right,
-        );
-    }
-
-    // transport
-    let cx = tx + (EXP_W - tx - 28.0) / 2.0;
-    let cy = 168.0;
-    let prev = Rect::new(cx - 92.0, cy - 20.0, 40.0, 40.0);
-    let play = Rect::new(cx - 26.0, cy - 26.0, 52.0, 52.0);
-    let next = Rect::new(cx + 52.0, cy - 20.0, 40.0, 40.0);
-    hits.push(Hit {
-        r: prev,
-        act: Act::Prev,
-    });
-    hits.push(Hit {
-        r: play,
-        act: Act::PlayPause,
-    });
-    hits.push(Hit {
-        r: next,
-        act: Act::Next,
-    });
-    for (r, act, glyph, ok) in [(prev, Act::Prev, '\u{E892}', m.can_prev), (next, Act::Next, '\u{E893}', m.can_next)] {
-        if hot(a, act) {
-            g.fill_rrect(r, 20.0, Color::white(0.10 * ca));
-        }
-        g.icon(glyph, r, &f.icon18, (if ok { T1 } else { T3 }).fade(ca));
-    }
-    let big = if hot(a, Act::PlayPause) { 1.0 } else { 0.92 };
-    g.fill_circle(play.cx(), play.cy(), 24.0, Color::white(big * ca));
-    let glyph = if m.playing { '\u{E769}' } else { '\u{E768}' };
-    g.icon(glyph, play, &f.icon22, Color(0.0, 0.0, 0.0, ca));
+    draw_lyrics_view(a, ca, hits, m, art, loading);
 }
+
+
 
 // -------------------------------------------------------------- controls ----
 
@@ -1419,5 +1362,1378 @@ mod tests {
     fn previews_collapse_whitespace_and_truncate() {
         assert_eq!(preview("a \n\t b   c"), "a b c");
         assert_eq!(preview(&"x".repeat(500)).chars().count(), 160);
+    }
+}
+
+// -------------------------------------------------------------- lyrics view ----
+
+fn wrap_lyric_line(s: &str, max_len: usize) -> Vec<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return vec!["\u{266A} \u{266A} \u{266A}".to_string()];
+    }
+    if trimmed.chars().count() <= max_len {
+        return vec![trimmed.to_string()];
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for w in words {
+        if cur.is_empty() {
+            cur.push_str(w);
+        } else if cur.chars().count() + 1 + w.chars().count() <= max_len {
+            cur.push(' ');
+            cur.push_str(w);
+        } else {
+            lines.push(cur);
+            cur = w.to_string();
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+fn draw_lyrics_view(a: &App, ca: f32, hits: &mut Vec<Hit>, m: &MediaState, art: &Option<ID2D1Bitmap>, loading: Option<&Skip>) {
+    let g = &a.gfx;
+    let f = &g.fonts;
+
+    // --- Progress & Time Computation ---
+    let (pos, dur) = if loading.is_some() { (0.0, 0.0) } else { m.progress(sys::filetime_now()) };
+    let frac = match a.seek_frac {
+        Some(fr) => fr,
+        None if dur > 0.0 => (pos / dur) as f32,
+        None => 0.0,
+    };
+    let shown = if a.seek_frac.is_some() {
+        frac as f64 * dur
+    } else {
+        pos
+    };
+
+    // --- Left Compact Dock: Symmetrical Centered Layout ---
+    let div_x = 186.0;
+
+    // 1. Centered Album Art (68x68) - Click to Open Spotify or current Album
+    let ar_size = 68.0;
+    let ar = Rect::new((div_x - ar_size) / 2.0, 8.0, ar_size, ar_size);
+    let art_act = if a.spotify_state.current_album_id.is_some() {
+        Act::SpotifyOpenCurrentAlbum
+    } else {
+        Act::SpotifyOpenApp
+    };
+    hits.push(Hit { r: ar, act: art_act });
+    let is_hot_art = hot(a, art_act);
+
+    match art {
+        Some(bmp) => {
+            g.draw_bitmap(bmp, ar, 10.0, ca);
+            g.stroke_rrect(ar, 10.0, if is_hot_art { Color(0.11, 0.84, 0.38, 0.7 * ca) } else { Color::white(0.10 * ca) }, 1.0);
+        }
+        None => {
+            g.fill_rrect(ar, 10.0, Color::white(0.08 * ca));
+            g.text("\u{266A}", ar, &f.big, T3.fade(ca), Align::Center);
+        }
+    }
+    if is_hot_art {
+        g.fill_rrect(ar, 10.0, Color::white(0.06 * ca));
+        if a.spotify_state.current_album_id.is_some() {
+            g.icon('\u{E93C}', Rect::new(ar.x + ar.w - 18.0, ar.y + ar.h - 18.0, 14.0, 14.0), &f.icon14, Color(0.11, 0.84, 0.38, 0.9 * ca));
+        }
+    }
+    if loading.is_some() {
+        g.fill_rrect(ar, 10.0, Color(0.0, 0.0, 0.0, 0.5 * ca));
+        spinner(g, ar.cx(), ar.cy(), 14.0, a.spin_t, a.accent, ca);
+    }
+
+    // 2. Track Title & Artist Centered Underneath
+    let title = if !m.has_track() { "Sin reproducci\u{00F3}n" } else if m.title.is_empty() { "Unknown title" } else { &m.title };
+    let artist_str = if !m.has_track() {
+        "Spotify inactivo".to_string()
+    } else if a.spotify_state.is_remote && !a.spotify_state.active_device_name.is_empty() {
+        if m.artist.is_empty() {
+            format!("En {}", a.spotify_state.active_device_name)
+        } else {
+            format!("{} \u{00B7} {}", m.artist, a.spotify_state.active_device_name)
+        }
+    } else if m.artist.is_empty() {
+        m.album.clone()
+    } else {
+        m.artist.clone()
+    };
+
+    let text_w = div_x - 16.0; // 170.0 px
+    let title_box = Rect::new(8.0, 84.0, text_w, 18.0);
+    let approx_tw = title.chars().count() as f32 * 7.5;
+    if approx_tw > text_w {
+        let speed = 22.0;
+        let gap = 28.0;
+        let span = approx_tw + gap;
+        let off = (a.spin_t * speed) % span;
+        g.with_clip(title_box, || {
+            g.text(title, Rect::new(title_box.x - off, title_box.y, approx_tw + 20.0, title_box.h), &f.body, T1.fade(ca), Align::Left);
+            if off > 0.0 {
+                g.text(title, Rect::new(title_box.x - off + span, title_box.y, approx_tw + 20.0, title_box.h), &f.body, T1.fade(ca), Align::Left);
+            }
+        });
+    } else {
+        g.text(title, title_box, &f.body, T1.fade(ca), Align::Center);
+    }
+
+    let artist_box = Rect::new(8.0, 102.0, text_w, 15.0);
+    let has_current_artist = a.spotify_state.current_artist_id.is_some();
+    if has_current_artist {
+        hits.push(Hit { r: artist_box, act: Act::SpotifyOpenCurrentArtist });
+    }
+    let is_hot_artist = has_current_artist && hot(a, Act::SpotifyOpenCurrentArtist);
+    let artist_col = if is_hot_artist { Color(0.11, 0.84, 0.38, 1.0) } else { T3 };
+
+    let approx_aw = artist_str.chars().count() as f32 * 6.5;
+    if approx_aw > text_w {
+        let speed = 18.0;
+        let gap = 24.0;
+        let span = approx_aw + gap;
+        let off = (a.spin_t * speed) % span;
+        g.with_clip(artist_box, || {
+            g.text(&artist_str, Rect::new(artist_box.x - off, artist_box.y, approx_aw + 20.0, artist_box.h), &f.tiny, artist_col.fade(ca), Align::Left);
+            if off > 0.0 {
+                g.text(&artist_str, Rect::new(artist_box.x - off + span, artist_box.y, approx_aw + 20.0, artist_box.h), &f.tiny, artist_col.fade(ca), Align::Left);
+            }
+        });
+    } else {
+        g.text(&artist_str, artist_box, &f.tiny, artist_col.fade(ca), Align::Center);
+    }
+    if is_hot_artist {
+        let line_w = approx_aw.min(text_w);
+        let lx = (artist_box.cx() - line_w / 2.0).max(artist_box.x);
+        g.fill_rrect(Rect::new(lx, artist_box.y + artist_box.h - 1.0, line_w, 1.0), 0.5, Color(0.11, 0.84, 0.38, 0.7 * ca));
+    }
+
+    // 3. Scrubber Progress Bar & Timestamps
+    let pbar = Rect::new(14.0, 122.0, 158.0, 14.0);
+    slider(a, pbar, frac, Act::Seek, a.accent, ca, hits, dur > 0.0 && m.can_seek);
+    g.text(&fmt_time(shown), Rect::new(14.0, 137.0, 45.0, 12.0), &f.tiny, T3.fade(ca), Align::Left);
+    if dur > 0.0 {
+        g.text(&fmt_time(dur), Rect::new(172.0 - 45.0, 137.0, 45.0, 12.0), &f.tiny, T3.fade(ca), Align::Right);
+    }
+
+    // 4. Symmetrical 5-Button Control Bar
+    // Spacing: [Shuffle: 12..38] [Prev: 44..70] [Play: 76..110] [Next: 116..142] [Like: 148..174]
+    let cy_ctrl = 166.0;
+    let shuf = Rect::new(12.0, cy_ctrl - 13.0, 26.0, 26.0);
+    let prev = Rect::new(44.0, cy_ctrl - 13.0, 26.0, 26.0);
+    let play = Rect::new(76.0, cy_ctrl - 17.0, 34.0, 34.0);
+    let next = Rect::new(116.0, cy_ctrl - 13.0, 26.0, 26.0);
+    let like = Rect::new(148.0, cy_ctrl - 13.0, 26.0, 26.0);
+
+    // 1. Shuffle Button (\u{E8B1} Media Shuffle)
+    hits.push(Hit { r: shuf, act: Act::SpotifyToggleShuffle });
+    if hot(a, Act::SpotifyToggleShuffle) { g.fill_rrect(shuf, 13.0, Color::white(0.10 * ca)); }
+    let is_shuf = a.spotify_state.shuffle;
+    let shuf_col = if is_shuf { Color(0.11, 0.84, 0.38, 1.0) } else { T3 };
+    g.icon('\u{E8B1}', shuf, &f.icon14, shuf_col.fade(ca));
+    if is_shuf {
+        g.fill_circle(shuf.cx(), shuf.y + shuf.h - 2.0, 1.5, Color(0.11, 0.84, 0.38, 1.0).fade(ca));
+    }
+
+    // 2. Prev Button (\u{E892})
+    hits.push(Hit { r: prev, act: Act::Prev });
+    if hot(a, Act::Prev) { g.fill_rrect(prev, 13.0, Color::white(0.10 * ca)); }
+    g.icon('\u{E892}', prev, &f.icon14, (if m.can_prev { T1 } else { T3 }).fade(ca));
+
+    // 3. Play/Pause Button (Centered prominent circle)
+    hits.push(Hit { r: play, act: Act::PlayPause });
+    let pbig = if hot(a, Act::PlayPause) { 1.0 } else { 0.92 };
+    g.fill_circle(play.cx(), play.cy(), 17.0, Color::white(pbig * ca));
+    let pglyph = if m.playing { '\u{E769}' } else { '\u{E768}' };
+    g.icon(pglyph, play, &f.icon14, Color(0.0, 0.0, 0.0, ca));
+
+    // 4. Next Button (\u{E893})
+    hits.push(Hit { r: next, act: Act::Next });
+    if hot(a, Act::Next) { g.fill_rrect(next, 13.0, Color::white(0.10 * ca)); }
+    g.icon('\u{E893}', next, &f.icon14, (if m.can_next { T1 } else { T3 }).fade(ca));
+
+    // 5. Like Button (\u{EB52} / \u{EB51})
+    hits.push(Hit { r: like, act: Act::SpotifyLike });
+    if hot(a, Act::SpotifyLike) { g.fill_rrect(like, 13.0, Color::white(0.10 * ca)); }
+    let is_liked = a.spotify_state.liked;
+    let l_glyph = if is_liked { '\u{EB52}' } else { '\u{EB51}' };
+    let l_col = if is_liked { Color(0.11, 0.84, 0.38, 1.0) } else { T3 };
+    g.icon(l_glyph, like, &f.icon14, l_col.fade(ca));
+
+    // Vertical Divider
+    g.fill_rrect(Rect::new(div_x, 12.0, 1.0, 176.0), 0.5, Color::white(0.05 * ca));
+
+    // --- Right Dynamic View (Spotify Multi-View + Navigation Tabs) ---
+    let sx = div_x + 14.0;
+    let sw = EXP_W - sx - 16.0;
+
+    // Sub-header navigation row (Title on left, 5 tabs on right)
+    let nav_y = 10.0;
+    let nav_h = 24.0;
+    let tab_w = 26.0;
+    let tab_gap = 4.0;
+    let total_tabs_w = 5.0 * tab_w + 4.0 * tab_gap; // 5 tabs
+    let tabs_x = sx + sw - total_tabs_w - 2.0;
+
+    if a.spotify_view == SpotifyView::Detail {
+        let back_r = Rect::new(sx, nav_y, 66.0, nav_h);
+        hits.push(Hit { r: back_r, act: Act::SpotifyDetailBack });
+        let is_back_hot = hot(a, Act::SpotifyDetailBack);
+        if is_back_hot {
+            g.fill_rrect(back_r, 6.0, Color::white(0.12 * ca));
+        } else {
+            g.fill_rrect(back_r, 6.0, Color::white(0.05 * ca));
+        }
+        g.icon('\u{E72B}', Rect::new(back_r.x + 6.0, back_r.y + 4.0, 14.0, 14.0), &f.icon14, (if is_back_hot { T1 } else { T2 }).fade(ca));
+        g.text("Volver", Rect::new(back_r.x + 22.0, back_r.y + 4.0, 40.0, 16.0), &f.tiny, (if is_back_hot { T1 } else { T2 }).fade(ca), Align::Left);
+
+        let det_title = match &a.spotify_state.detail_view {
+            Some(crate::spotify::DetailViewKind::Album { name, .. }) => name.as_str(),
+            Some(crate::spotify::DetailViewKind::Artist { name, .. }) => name.as_str(),
+            None => "Detalle",
+        };
+        g.text(det_title, Rect::new(sx + 74.0, nav_y + 3.0, (tabs_x - sx - 80.0).max(40.0), 18.0), &f.small, T1.fade(ca), Align::Left);
+    } else {
+        let view_title = match a.spotify_view {
+            SpotifyView::Current => "Letras Sincronizadas",
+            SpotifyView::Search => "Buscador de Spotify",
+            SpotifyView::Playlists => "Tus Playlists",
+            SpotifyView::Queue => "Cola de Reproducci\u{00F3}n",
+            SpotifyView::Connect => "Spotify Connect",
+            SpotifyView::Detail => "Detalle",
+        };
+        g.text(view_title, Rect::new(sx + 2.0, nav_y + 2.0, 150.0, 20.0), &f.small, T2.fade(ca), Align::Left);
+        if a.spotify_view == SpotifyView::Playlists {
+            let ref_r = Rect::new(sx + 80.0, nav_y + 2.0, 20.0, 20.0);
+            hits.push(Hit { r: ref_r, act: Act::SpotifyRefreshPlaylists });
+            let is_ref_hot = hot(a, Act::SpotifyRefreshPlaylists);
+            if is_ref_hot {
+                g.fill_rrect(ref_r, 5.0, Color::white(0.10 * ca));
+            }
+            g.icon('\u{E72C}', ref_r, &f.icon14, (if is_ref_hot { T1 } else { T3 }).fade(ca));
+        } else if a.spotify_view == SpotifyView::Queue {
+            let ref_r = Rect::new(sx + 140.0, nav_y + 2.0, 20.0, 20.0);
+            hits.push(Hit { r: ref_r, act: Act::SpotifyRefreshQueue });
+            let is_ref_hot = hot(a, Act::SpotifyRefreshQueue);
+            if is_ref_hot {
+                g.fill_rrect(ref_r, 5.0, Color::white(0.10 * ca));
+            }
+            g.icon('\u{E72C}', ref_r, &f.icon14, (if is_ref_hot { T1 } else { T3 }).fade(ca));
+        } else if a.spotify_view == SpotifyView::Connect {
+            let ref_r = Rect::new(sx + 105.0, nav_y + 2.0, 20.0, 20.0);
+            hits.push(Hit { r: ref_r, act: Act::SpotifyRefreshDevices });
+            let is_ref_hot = hot(a, Act::SpotifyRefreshDevices);
+            if is_ref_hot {
+                g.fill_rrect(ref_r, 5.0, Color::white(0.10 * ca));
+            }
+            g.icon('\u{E72C}', ref_r, &f.icon14, (if is_ref_hot { T1 } else { T3 }).fade(ca));
+        }
+    }
+
+    // 5 Segmented Tabs
+    let tabs = [
+        (SpotifyView::Current, '\u{EC26}', "Letras"),
+        (SpotifyView::Search, '\u{E721}', "Buscar"),
+        (SpotifyView::Playlists, '\u{E8F1}', "Playlists"),
+        (SpotifyView::Queue, '\u{EA55}', "Cola"),
+        (SpotifyView::Connect, '\u{E7F4}', "Dispositivos"),
+    ];
+
+    for (idx, &(view, glyph, _hint)) in tabs.iter().enumerate() {
+        let tr = Rect::new(tabs_x + idx as f32 * (tab_w + tab_gap), nav_y, tab_w, nav_h);
+        hits.push(Hit { r: tr, act: Act::SpotifyTab(view) });
+        let is_active = a.spotify_view == view;
+        let is_hot = hot(a, Act::SpotifyTab(view));
+        if is_active {
+            g.fill_rrect(tr, 8.0, Color(0.11, 0.84, 0.38, 0.22 * ca));
+            g.stroke_rrect(tr, 8.0, Color(0.11, 0.84, 0.38, 0.45 * ca), 1.0);
+        } else if is_hot {
+            g.fill_rrect(tr, 8.0, Color::white(0.10 * ca));
+        }
+        let col = if is_active {
+            Color(0.11, 0.84, 0.38, 1.0)
+        } else if is_hot {
+            T1
+        } else {
+            T3
+        };
+        g.icon(glyph, tr, &f.icon14, col.fade(ca));
+    }
+
+
+    match a.spotify_view {
+        SpotifyView::Search => {
+            use crate::spotify::SpotifyAuthStatus;
+            if a.spotify_state.auth_status == SpotifyAuthStatus::Authorizing {
+                let card = Rect::new(sx + 10.0, 44.0, sw - 20.0, 126.0);
+                g.fill_rrect(card, 12.0, Color::white(0.04 * ca));
+                g.stroke_rrect(card, 12.0, Color(0.11, 0.84, 0.38, 0.35 * ca), 1.0);
+                spinner(g, sx + sw * 0.5, 66.0, 14.0, a.spin_t, a.accent, ca);
+                g.text("Autoriz\u{00E1} Nock en tu navegador", Rect::new(sx, 86.0, sw, 18.0), &f.body, T1.fade(ca), Align::Center);
+                g.text("El enlace se copi\u{00F3} a tu portapapeles (Ctrl+V)", Rect::new(sx, 104.0, sw, 15.0), &f.tiny, T2.fade(ca), Align::Center);
+
+                let btn_w = 104.0;
+                let btn_h = 24.0;
+                let b1 = Rect::new(sx + sw * 0.5 - btn_w - 6.0, 126.0, btn_w, btn_h);
+                let b2 = Rect::new(sx + sw * 0.5 + 6.0, 126.0, btn_w, btn_h);
+
+                hits.push(Hit { r: b1, act: Act::SpotifyStartAuth });
+                let hot_b1 = hot(a, Act::SpotifyStartAuth);
+                g.fill_rrect(b1, 6.0, Color::white((if hot_b1 { 0.14 } else { 0.06 }) * ca));
+                g.text("Reabrir browser", b1, &f.tiny, (if hot_b1 { T1 } else { T2 }).fade(ca), Align::Center);
+
+                hits.push(Hit { r: b2, act: Act::SpotifyCopyAuthUrl });
+                let hot_b2 = hot(a, Act::SpotifyCopyAuthUrl);
+                g.fill_rrect(b2, 6.0, Color(0.11, 0.84, 0.38, (if hot_b2 { 0.35 } else { 0.18 }) * ca));
+                g.text("Copiar enlace", b2, &f.tiny, Color(0.11, 0.84, 0.38, 1.0).fade(ca), Align::Center);
+                return;
+            }
+
+            if a.spotify_state.auth_status == SpotifyAuthStatus::Disconnected {
+                let card = Rect::new(sx + 10.0, 44.0, sw - 20.0, 126.0);
+                g.fill_rrect(card, 12.0, Color::white(0.04 * ca));
+                g.icon('\u{E8D6}', Rect::new(sx, 56.0, sw, 24.0), &f.icon22, Color(0.11, 0.84, 0.38, 1.0).fade(ca));
+                g.text("Permisos de Spotify Requeridos", Rect::new(sx, 84.0, sw, 20.0), &f.body, T1.fade(ca), Align::Center);
+                g.text("Para controlar la reproducci\u{00F3}n y buscar tus temas", Rect::new(sx, 104.0, sw, 16.0), &f.tiny, T3.fade(ca), Align::Center);
+
+                let btn = Rect::new(sx + sw * 0.5 - 90.0, 126.0, 180.0, 28.0);
+                hits.push(Hit { r: btn, act: Act::SpotifyStartAuth });
+                let hot_btn = hot(a, Act::SpotifyStartAuth);
+                g.fill_rrect(btn, 14.0, Color(0.11, 0.84, 0.38, (if hot_btn { 0.95 } else { 0.85 }) * ca));
+                g.text("Vincular con Spotify", btn, &f.small, Color(0.0, 0.0, 0.0, 1.0), Align::Center);
+                return;
+            }
+
+            let box_r = Rect::new(sx + 4.0, 36.0, sw - 8.0, 26.0);
+            hits.push(Hit { r: box_r, act: Act::SpotifyTab(SpotifyView::Search) });
+            let is_focused = a.entering.is_some();
+            g.fill_rrect(box_r, 8.0, Color::white(if is_focused { 0.10 } else { 0.05 } * ca));
+            g.stroke_rrect(box_r, 8.0, Color(0.11, 0.84, 0.38, if is_focused { 0.6 } else { 0.2 } * ca), 1.0);
+            g.icon('\u{E721}', Rect::new(box_r.x + 8.0, box_r.y + 4.0, 18.0, 18.0), &f.icon14, Color(0.11, 0.84, 0.38, 1.0).fade(ca));
+
+            let q = &a.spotify_search_query;
+            let cursor = if is_focused && (a.spin_t * 2.5).fract() < 0.5 { "|" } else { "" };
+            if q.is_empty() {
+                g.text("Buscar canciones, \u{00E1}lbumes o artistas...", Rect::new(box_r.x + 30.0, box_r.y + 3.0, box_r.w - 60.0, 20.0), &f.small, T3.fade(ca), Align::Left);
+            } else {
+                g.text(&format!("{}{}", q, cursor), Rect::new(box_r.x + 30.0, box_r.y + 3.0, box_r.w - 60.0, 20.0), &f.small, T1.fade(ca), Align::Left);
+            }
+
+            if !q.is_empty() {
+                let clr = Rect::new(box_r.x + box_r.w - 24.0, box_r.y + 3.0, 20.0, 20.0);
+                hits.push(Hit { r: clr, act: Act::SpotifySearchClear });
+                g.text("\u{2715}", clr, &f.tiny, (if hot(a, Act::SpotifySearchClear) { T1 } else { T3 }).fade(ca), Align::Center);
+            }
+
+            // Filter Chips: [ Todos | Canciones | Álbumes | Artistas | Playlists ]
+            use crate::spotify::SearchFilter;
+            let filters = [
+                (SearchFilter::All, "Todos"),
+                (SearchFilter::Tracks, "Canciones"),
+                (SearchFilter::Albums, "\u{00C1}lbumes"),
+                (SearchFilter::Artists, "Artistas"),
+                (SearchFilter::Playlists, "Playlists"),
+            ];
+            let chip_gap = 4.0;
+            let chip_w = ((sw - 8.0 - chip_gap * 4.0) / 5.0).floor();
+            let chips_y = 65.0;
+            let chips_h = 20.0;
+            for (i, &(f_val, f_lbl)) in filters.iter().enumerate() {
+                let cr = Rect::new(sx + 4.0 + i as f32 * (chip_w + chip_gap), chips_y, chip_w, chips_h);
+                hits.push(Hit { r: cr, act: Act::SpotifySelectSearchFilter(f_val) });
+                let is_sel = a.spotify_state.search_filter == f_val;
+                let is_hot_chip = hot(a, Act::SpotifySelectSearchFilter(f_val));
+                if is_sel {
+                    g.fill_rrect(cr, 10.0, Color(0.11, 0.84, 0.38, 0.22 * ca));
+                    g.stroke_rrect(cr, 10.0, Color(0.11, 0.84, 0.38, 0.55 * ca), 1.0);
+                } else if is_hot_chip {
+                    g.fill_rrect(cr, 10.0, Color::white(0.10 * ca));
+                } else {
+                    g.fill_rrect(cr, 10.0, Color::white(0.04 * ca));
+                }
+                let txt_col = if is_sel {
+                    Color(0.11, 0.84, 0.38, 1.0)
+                } else if is_hot_chip {
+                    T1
+                } else {
+                    T3
+                };
+                g.text(f_lbl, cr, &f.tiny, txt_col.fade(ca), Align::Center);
+            }
+
+            let list_y = 89.0;
+            let list_h = 105.0;
+            let list_r = Rect::new(sx + 4.0, list_y, sw - 8.0, list_h);
+
+            let show_tracks = matches!(a.spotify_state.search_filter, SearchFilter::All | SearchFilter::Tracks);
+            let show_albums = matches!(a.spotify_state.search_filter, SearchFilter::All | SearchFilter::Albums);
+            let show_artists = matches!(a.spotify_state.search_filter, SearchFilter::All | SearchFilter::Artists);
+            let show_playlists = matches!(a.spotify_state.search_filter, SearchFilter::All | SearchFilter::Playlists);
+            let is_all = a.spotify_state.search_filter == SearchFilter::All;
+
+            let has_any_results = !a.spotify_state.search_results.is_empty()
+                || !a.spotify_state.search_albums.is_empty()
+                || !a.spotify_state.search_artists.is_empty()
+                || !a.spotify_state.search_playlists.is_empty();
+
+            if a.spotify_state.search_loading {
+                spinner(g, sx + sw * 0.5, list_y + 35.0, 16.0, a.spin_t, a.accent, ca);
+                g.text("Buscando en Spotify...", Rect::new(sx, list_y + 58.0, sw, 18.0), &f.tiny, T2.fade(ca), Align::Center);
+            } else if !has_any_results {
+                if q.is_empty() {
+                    g.icon('\u{E721}', Rect::new(sx, list_y + 15.0, sw, 26.0), &f.icon22, T3.fade(ca));
+                    g.text("Escrib\u{00ED} para buscar en todo Spotify", Rect::new(sx, list_y + 45.0, sw, 20.0), &f.body, T2.fade(ca), Align::Center);
+                    g.text("\u{21B5} Enter reproduce el primer resultado", Rect::new(sx, list_y + 68.0, sw, 18.0), &f.tiny, T3.fade(ca), Align::Center);
+                } else {
+                    g.text(&format!("No se encontraron resultados para \"{}\"", q), Rect::new(sx, list_y + 40.0, sw, 20.0), &f.small, T3.fade(ca), Align::Center);
+                }
+            } else {
+                let mut total_content_h = 0.0;
+                if show_tracks && !a.spotify_state.search_results.is_empty() {
+                    if is_all { total_content_h += 18.0; }
+                    total_content_h += a.spotify_state.search_results.len() as f32 * 31.0;
+                }
+                if show_albums && !a.spotify_state.search_albums.is_empty() {
+                    if is_all { total_content_h += 18.0; }
+                    total_content_h += a.spotify_state.search_albums.len() as f32 * 34.0;
+                }
+                if show_artists && !a.spotify_state.search_artists.is_empty() {
+                    if is_all { total_content_h += 18.0; }
+                    total_content_h += a.spotify_state.search_artists.len() as f32 * 32.0;
+                }
+                if show_playlists && !a.spotify_state.search_playlists.is_empty() {
+                    if is_all { total_content_h += 18.0; }
+                    total_content_h += a.spotify_state.search_playlists.len() as f32 * 34.0;
+                }
+
+                let row_w = if total_content_h > list_h { sw - 14.0 } else { sw - 8.0 };
+
+                g.with_clip(list_r, || {
+                    let mut cur_y = list_y - a.spotify_search_scroll;
+
+                    // 1. CANCIONES
+                    if show_tracks && !a.spotify_state.search_results.is_empty() {
+                        if is_all {
+                            if cur_y + 16.0 >= list_r.y && cur_y <= list_r.y + list_r.h {
+                                g.text("CANCIONES", Rect::new(sx + 6.0, cur_y + 2.0, row_w, 14.0), &f.tiny, Color(0.11, 0.84, 0.38, 0.9 * ca), Align::Left);
+                            }
+                            cur_y += 18.0;
+                        }
+                        for (idx, track) in a.spotify_state.search_results.iter().enumerate() {
+                            let ry = cur_y;
+                            let rh = 28.0;
+                            cur_y += 31.0;
+                            if ry + rh < list_r.y || ry > list_r.y + list_r.h {
+                                continue;
+                            }
+                            let row_r = Rect::new(sx + 4.0, ry, row_w, rh);
+                            let is_hot_row = hot(a, Act::SpotifyPlay(idx));
+                            g.fill_rrect(row_r, 6.0, Color::white(if is_hot_row { 0.08 } else { 0.03 } * ca));
+
+                            let hit_top = ry.max(list_r.y);
+                            let hit_bot = (ry + rh).min(list_r.y + list_r.h);
+                            if hit_bot > hit_top {
+                                hits.push(Hit { r: Rect::new(row_r.x, hit_top, row_r.w - 55.0, hit_bot - hit_top), act: Act::SpotifyPlay(idx) });
+                            }
+
+                            g.icon('\u{E8D6}', Rect::new(row_r.x + 6.0, row_r.y + 5.0, 18.0, 18.0), &f.icon14, Color(0.11, 0.84, 0.38, 1.0).fade(ca));
+                            let info_w = row_r.w - 68.0;
+                            g.text(&track.name, Rect::new(row_r.x + 28.0, row_r.y + 1.0, info_w, 14.0), &f.small, T1.fade(ca), Align::Left);
+                            let dur_str = fmt_time(track.duration_s as f64);
+                            let sub_info = format!("{} \u{2022} {}", track.artist, dur_str);
+                            g.text(&sub_info, Rect::new(row_r.x + 28.0, row_r.y + 14.0, info_w, 12.0), &f.tiny, T3.fade(ca), Align::Left);
+
+                            // Like button
+                            let like_btn = Rect::new(row_r.x + row_r.w - 52.0, row_r.y + 3.0, 22.0, 22.0);
+                            if like_btn.cy() >= list_r.y && like_btn.cy() <= list_r.y + list_r.h {
+                                hits.push(Hit { r: like_btn, act: Act::SpotifyLikeTrack(idx) });
+                            }
+                            let hot_like = hot(a, Act::SpotifyLikeTrack(idx));
+                            let (heart_ch, heart_col) = if track.liked {
+                                ('\u{EB52}', Color(0.11, 0.84, 0.38, 1.0))
+                            } else {
+                                ('\u{EB51}', Color::white(if hot_like { 0.85 } else { 0.35 }))
+                            };
+                            g.icon(heart_ch, Rect::new(like_btn.x + 4.0, like_btn.y + 4.0, 14.0, 14.0), &f.icon14, heart_col.fade(ca));
+
+                            // Play button
+                            let play_btn = Rect::new(row_r.x + row_r.w - 26.0, row_r.y + 3.0, 22.0, 22.0);
+                            if play_btn.cy() >= list_r.y && play_btn.cy() <= list_r.y + list_r.h {
+                                hits.push(Hit { r: play_btn, act: Act::SpotifyPlay(idx) });
+                            }
+                            let hot_play = hot(a, Act::SpotifyPlay(idx));
+                            g.fill_rrect(play_btn, 11.0, Color(0.11, 0.84, 0.38, if hot_play { 0.95 } else { 0.20 } * ca));
+                            g.icon('\u{E768}', Rect::new(play_btn.x + 5.0, play_btn.y + 5.0, 12.0, 12.0), &f.icon14, if hot_play { Color(0.0, 0.0, 0.0, 1.0) } else { Color(0.11, 0.84, 0.38, 1.0) }.fade(ca));
+                        }
+                    }
+
+                    // 2. ALBUMES
+                    if show_albums && !a.spotify_state.search_albums.is_empty() {
+                        if is_all {
+                            if cur_y + 16.0 >= list_r.y && cur_y <= list_r.y + list_r.h {
+                                g.text("\u{00C1}LBUMES", Rect::new(sx + 6.0, cur_y + 2.0, row_w, 14.0), &f.tiny, Color(0.11, 0.84, 0.38, 0.9 * ca), Align::Left);
+                            }
+                            cur_y += 18.0;
+                        }
+                        for (idx, alb) in a.spotify_state.search_albums.iter().enumerate() {
+                            let ry = cur_y;
+                            let rh = 31.0;
+                            cur_y += 34.0;
+                            if ry + rh < list_r.y || ry > list_r.y + list_r.h {
+                                continue;
+                            }
+                            let row_r = Rect::new(sx + 4.0, ry, row_w, rh);
+                            let is_hot_row = hot(a, Act::SpotifyOpenAlbum(idx));
+                            g.fill_rrect(row_r, 6.0, Color::white(if is_hot_row { 0.09 } else { 0.03 } * ca));
+
+                            let hit_top = ry.max(list_r.y);
+                            let hit_bot = (ry + rh).min(list_r.y + list_r.h);
+                            if hit_bot > hit_top {
+                                hits.push(Hit { r: Rect::new(row_r.x, hit_top, row_r.w, hit_bot - hit_top), act: Act::SpotifyOpenAlbum(idx) });
+                            }
+
+                            let icon_box = Rect::new(row_r.x + 5.0, row_r.y + 4.0, 23.0, 23.0);
+                            g.fill_rrect(icon_box, 4.0, Color::white(0.06 * ca));
+                            g.icon('\u{E93C}', icon_box, &f.icon14, Color(0.11, 0.84, 0.38, 1.0).fade(ca));
+
+                            let info_w = row_r.w - 65.0;
+                            g.text(&alb.name, Rect::new(row_r.x + 32.0, row_r.y + 2.0, info_w, 14.0), &f.small, T1.fade(ca), Align::Left);
+                            let sub_alb = if alb.year.is_empty() {
+                                format!("{} \u{2022} {} temas", alb.artist, alb.track_count)
+                            } else {
+                                format!("{} \u{2022} {} \u{2022} {} temas", alb.artist, alb.year, alb.track_count)
+                            };
+                            g.text(&sub_alb, Rect::new(row_r.x + 32.0, row_r.y + 16.0, info_w, 12.0), &f.tiny, T3.fade(ca), Align::Left);
+
+                            g.icon('\u{E76C}', Rect::new(row_r.x + row_r.w - 24.0, row_r.y + 8.0, 16.0, 16.0), &f.icon14, (if is_hot_row { T1 } else { T3 }).fade(ca));
+                        }
+                    }
+
+                    // 3. ARTISTAS
+                    if show_artists && !a.spotify_state.search_artists.is_empty() {
+                        if is_all {
+                            if cur_y + 16.0 >= list_r.y && cur_y <= list_r.y + list_r.h {
+                                g.text("ARTISTAS", Rect::new(sx + 6.0, cur_y + 2.0, row_w, 14.0), &f.tiny, Color(0.11, 0.84, 0.38, 0.9 * ca), Align::Left);
+                            }
+                            cur_y += 18.0;
+                        }
+                        for (idx, art) in a.spotify_state.search_artists.iter().enumerate() {
+                            let ry = cur_y;
+                            let rh = 29.0;
+                            cur_y += 32.0;
+                            if ry + rh < list_r.y || ry > list_r.y + list_r.h {
+                                continue;
+                            }
+                            let row_r = Rect::new(sx + 4.0, ry, row_w, rh);
+                            let is_hot_row = hot(a, Act::SpotifyOpenArtist(idx));
+                            g.fill_rrect(row_r, 6.0, Color::white(if is_hot_row { 0.09 } else { 0.03 } * ca));
+
+                            let hit_top = ry.max(list_r.y);
+                            let hit_bot = (ry + rh).min(list_r.y + list_r.h);
+                            if hit_bot > hit_top {
+                                hits.push(Hit { r: Rect::new(row_r.x, hit_top, row_r.w, hit_bot - hit_top), act: Act::SpotifyOpenArtist(idx) });
+                            }
+
+                            let icon_box = Rect::new(row_r.x + 5.0, row_r.y + 4.0, 21.0, 21.0);
+                            g.fill_rrect(icon_box, 10.5, Color(0.11, 0.84, 0.38, 0.20 * ca));
+                            g.icon('\u{E77B}', icon_box, &f.icon14, Color(0.11, 0.84, 0.38, 1.0).fade(ca));
+
+                            let info_w = row_r.w - 65.0;
+                            g.text(&art.name, Rect::new(row_r.x + 32.0, row_r.y + 2.0, info_w, 14.0), &f.small, T1.fade(ca), Align::Left);
+                            g.text("Artista \u{2022} Ver discograf\u{00ED}a", Rect::new(row_r.x + 32.0, row_r.y + 15.0, info_w, 12.0), &f.tiny, T3.fade(ca), Align::Left);
+
+                            g.icon('\u{E76C}', Rect::new(row_r.x + row_r.w - 24.0, row_r.y + 7.0, 16.0, 16.0), &f.icon14, (if is_hot_row { T1 } else { T3 }).fade(ca));
+                        }
+                    }
+
+                    // 4. PLAYLISTS
+                    if show_playlists && !a.spotify_state.search_playlists.is_empty() {
+                        if is_all {
+                            if cur_y + 16.0 >= list_r.y && cur_y <= list_r.y + list_r.h {
+                                g.text("PLAYLISTS", Rect::new(sx + 6.0, cur_y + 2.0, row_w, 14.0), &f.tiny, Color(0.11, 0.84, 0.38, 0.9 * ca), Align::Left);
+                            }
+                            cur_y += 18.0;
+                        }
+                        for (idx, pl) in a.spotify_state.search_playlists.iter().enumerate() {
+                            let ry = cur_y;
+                            let rh = 31.0;
+                            cur_y += 34.0;
+                            if ry + rh < list_r.y || ry > list_r.y + list_r.h {
+                                continue;
+                            }
+                            let row_r = Rect::new(sx + 4.0, ry, row_w, rh);
+                            let is_hot_row = hot(a, Act::SpotifyPlayPlaylist(idx));
+                            g.fill_rrect(row_r, 6.0, Color::white(if is_hot_row { 0.09 } else { 0.03 } * ca));
+
+                            let hit_top = ry.max(list_r.y);
+                            let hit_bot = (ry + rh).min(list_r.y + list_r.h);
+                            if hit_bot > hit_top {
+                                hits.push(Hit { r: Rect::new(row_r.x, hit_top, row_r.w, hit_bot - hit_top), act: Act::SpotifyPlayPlaylist(idx) });
+                            }
+
+                            let icon_box = Rect::new(row_r.x + 5.0, row_r.y + 4.0, 23.0, 23.0);
+                            g.fill_rrect(icon_box, 4.0, Color::white(0.06 * ca));
+                            g.icon('\u{E8F1}', icon_box, &f.icon14, Color(0.11, 0.84, 0.38, 1.0).fade(ca));
+
+                            let info_w = row_r.w - 65.0;
+                            g.text(&pl.name, Rect::new(row_r.x + 32.0, row_r.y + 2.0, info_w, 14.0), &f.small, T1.fade(ca), Align::Left);
+                            let sub_pl = format!("{} \u{2022} {} temas", pl.owner, pl.track_count);
+                            g.text(&sub_pl, Rect::new(row_r.x + 32.0, row_r.y + 16.0, info_w, 12.0), &f.tiny, T3.fade(ca), Align::Left);
+
+                            let play_btn = Rect::new(row_r.x + row_r.w - 26.0, row_r.y + 5.0, 22.0, 22.0);
+                            let hot_play = hot(a, Act::SpotifyPlayPlaylist(idx));
+                            g.fill_rrect(play_btn, 11.0, Color(0.11, 0.84, 0.38, if hot_play { 0.95 } else { 0.20 } * ca));
+                            g.icon('\u{E768}', Rect::new(play_btn.x + 5.0, play_btn.y + 5.0, 12.0, 12.0), &f.icon14, if hot_play { Color(0.0, 0.0, 0.0, 1.0) } else { Color(0.11, 0.84, 0.38, 1.0) }.fade(ca));
+                        }
+                    }
+                });
+
+                // Scrollbar indicator
+                if total_content_h > list_h {
+                    let sb_x = sx + sw - 6.0;
+                    let sb_track = Rect::new(sb_x, list_y, 3.0, list_h);
+                    g.fill_rrect(sb_track, 1.5, Color::white(0.04 * ca));
+                    let bar_h = ((list_h / total_content_h) * list_h).max(18.0);
+                    let max_scroll = total_content_h - list_h;
+                    let scroll_frac = if max_scroll > 0.0 { (a.spotify_search_scroll / max_scroll).clamp(0.0, 1.0) } else { 0.0 };
+                    let bar_y = list_y + scroll_frac * (list_h - bar_h);
+                    let thumb = Rect::new(sb_x, bar_y, 3.0, bar_h);
+                    g.fill_rrect(thumb, 1.5, Color::white(0.25 * ca));
+                }
+            }
+            return;
+        }
+        SpotifyView::Playlists => {
+            use crate::spotify::SpotifyAuthStatus;
+            if a.spotify_state.auth_status == SpotifyAuthStatus::Authorizing {
+                let card = Rect::new(sx + 10.0, 44.0, sw - 20.0, 126.0);
+                g.fill_rrect(card, 12.0, Color::white(0.04 * ca));
+                g.stroke_rrect(card, 12.0, Color(0.11, 0.84, 0.38, 0.35 * ca), 1.0);
+                spinner(g, sx + sw * 0.5, 66.0, 14.0, a.spin_t, a.accent, ca);
+                g.text("Autoriz\u{00E1} Nock en tu navegador", Rect::new(sx, 86.0, sw, 18.0), &f.body, T1.fade(ca), Align::Center);
+                g.text("El enlace se copi\u{00F3} a tu portapapeles (Ctrl+V)", Rect::new(sx, 104.0, sw, 15.0), &f.tiny, T2.fade(ca), Align::Center);
+
+                let btn_w = 104.0;
+                let btn_h = 24.0;
+                let b1 = Rect::new(sx + sw * 0.5 - btn_w - 6.0, 126.0, btn_w, btn_h);
+                let b2 = Rect::new(sx + sw * 0.5 + 6.0, 126.0, btn_w, btn_h);
+
+                hits.push(Hit { r: b1, act: Act::SpotifyStartAuth });
+                let hot_b1 = hot(a, Act::SpotifyStartAuth);
+                g.fill_rrect(b1, 6.0, Color::white((if hot_b1 { 0.14 } else { 0.06 }) * ca));
+                g.text("Reabrir browser", b1, &f.tiny, (if hot_b1 { T1 } else { T2 }).fade(ca), Align::Center);
+
+                hits.push(Hit { r: b2, act: Act::SpotifyCopyAuthUrl });
+                let hot_b2 = hot(a, Act::SpotifyCopyAuthUrl);
+                g.fill_rrect(b2, 6.0, Color(0.11, 0.84, 0.38, (if hot_b2 { 0.35 } else { 0.18 }) * ca));
+                g.text("Copiar enlace", b2, &f.tiny, Color(0.11, 0.84, 0.38, 1.0).fade(ca), Align::Center);
+                return;
+            }
+
+            if a.spotify_state.auth_status == SpotifyAuthStatus::Disconnected {
+                let card = Rect::new(sx + 10.0, 44.0, sw - 20.0, 126.0);
+                g.fill_rrect(card, 12.0, Color::white(0.04 * ca));
+                g.icon('\u{E8D6}', Rect::new(sx, 56.0, sw, 24.0), &f.icon22, Color(0.11, 0.84, 0.38, 1.0).fade(ca));
+                g.text("Permisos de Spotify Requeridos", Rect::new(sx, 84.0, sw, 20.0), &f.body, T1.fade(ca), Align::Center);
+                g.text("Para acceder a tus playlists y biblioteca", Rect::new(sx, 104.0, sw, 16.0), &f.tiny, T3.fade(ca), Align::Center);
+
+                let btn = Rect::new(sx + sw * 0.5 - 90.0, 126.0, 180.0, 28.0);
+                hits.push(Hit { r: btn, act: Act::SpotifyStartAuth });
+                let hot_btn = hot(a, Act::SpotifyStartAuth);
+                g.fill_rrect(btn, 14.0, Color(0.11, 0.84, 0.38, (if hot_btn { 0.95 } else { 0.85 }) * ca));
+                g.text("Vincular con Spotify", btn, &f.small, Color(0.0, 0.0, 0.0, 1.0), Align::Center);
+                return;
+            }
+
+            if a.spotify_state.playlists_loading && a.spotify_state.playlists.is_empty() {
+                spinner(g, sx + sw * 0.5, 96.0, 16.0, a.spin_t, a.accent, ca);
+                g.text("Cargando tus playlists...", Rect::new(sx, 118.0, sw, 20.0), &f.small, T2.fade(ca), Align::Center);
+                return;
+            }
+
+            let list_y = 38.0;
+            let list_h = 150.0;
+            let list_r = Rect::new(sx, list_y, sw, list_h);
+
+            let row_h = 34.0;
+            let row_step = 37.0;
+            let n_total = 1 + a.spotify_state.playlists.len();
+            let total_content_h = (n_total as f32 * row_step - 3.0).max(0.0);
+            let row_w = if total_content_h > list_h { sw - 10.0 } else { sw - 4.0 };
+
+            g.with_clip(list_r, || {
+                // Item 0: Canciones que te gustan (Liked Songs / Biblioteca)
+                let ry0 = list_y - a.spotify_playlists_scroll;
+                if ry0 + row_h >= list_r.y && ry0 <= list_r.y + list_r.h {
+                    let r0 = Rect::new(sx + 2.0, ry0, row_w, row_h);
+                    let hot0 = hot(a, Act::SpotifyPlayPlaylist(0));
+                    hits.push(Hit { r: r0, act: Act::SpotifyPlayPlaylist(0) });
+                    if hot0 {
+                        g.fill_rrect(r0, 8.0, Color::white(0.07 * ca));
+                    }
+
+                    // Green heart badge
+                    let badge = Rect::new(r0.x + 3.0, r0.y + 4.0, 26.0, 26.0);
+                    g.fill_rrect(badge, 6.0, Color(0.11, 0.84, 0.38, 0.22 * ca));
+                    g.icon('\u{EB52}', badge, &f.icon14, Color(0.11, 0.84, 0.38, 1.0).fade(ca));
+
+                    let tx = r0.x + 36.0;
+                    let tw = row_w - 70.0;
+                    g.text("Canciones que te gustan", Rect::new(tx, r0.y + 2.0, tw, 17.0), &f.body, (if hot0 { Color(0.11, 0.84, 0.38, 1.0) } else { T1 }).fade(ca), Align::Left);
+                    g.text("Tu colecci\u{00F3}n personal", Rect::new(tx, r0.y + 18.0, tw, 14.0), &f.tiny, T3.fade(ca), Align::Left);
+
+                    // Play icon button
+                    let pb = Rect::new(r0.x + row_w - 28.0, r0.y + 4.0, 26.0, 26.0);
+                    if hot0 {
+                        g.fill_rrect(pb, 13.0, Color(0.11, 0.84, 0.38, 0.25 * ca));
+                    }
+                    g.icon('\u{E768}', pb, &f.icon14, (if hot0 { Color(0.11, 0.84, 0.38, 1.0) } else { T3 }).fade(ca));
+                }
+
+                // Items 1..N: User Playlists
+                for (idx, pl) in a.spotify_state.playlists.iter().enumerate() {
+                    let item_idx = idx + 1;
+                    let ry = list_y - a.spotify_playlists_scroll + item_idx as f32 * row_step;
+                    if ry + row_h < list_r.y || ry > list_r.y + list_r.h {
+                        continue;
+                    }
+
+                    let rr = Rect::new(sx + 2.0, ry, row_w, row_h);
+                    let is_hot = hot(a, Act::SpotifyPlayPlaylist(item_idx));
+                    hits.push(Hit { r: rr, act: Act::SpotifyPlayPlaylist(item_idx) });
+                    if is_hot {
+                        g.fill_rrect(rr, 8.0, Color::white(0.06 * ca));
+                    }
+
+                    // Playlist icon badge
+                    let badge = Rect::new(rr.x + 3.0, rr.y + 4.0, 26.0, 26.0);
+                    g.fill_rrect(badge, 6.0, Color::white(0.06 * ca));
+                    g.icon('\u{E8F1}', badge, &f.icon14, (if is_hot { Color(0.11, 0.84, 0.38, 1.0) } else { T2 }).fade(ca));
+
+                    let tx = rr.x + 36.0;
+                    let tw = row_w - 70.0;
+                    g.text(&pl.name, Rect::new(tx, rr.y + 2.0, tw, 17.0), &f.body, (if is_hot { Color(0.11, 0.84, 0.38, 1.0) } else { T1 }).fade(ca), Align::Left);
+                    let meta = format!("{} temas \u{2022} {}", pl.track_count, pl.owner);
+                    g.text(&meta, Rect::new(tx, rr.y + 18.0, tw, 14.0), &f.tiny, T3.fade(ca), Align::Left);
+
+                    // Play icon button
+                    let pb = Rect::new(rr.x + row_w - 28.0, rr.y + 4.0, 26.0, 26.0);
+                    if is_hot {
+                        g.fill_rrect(pb, 13.0, Color(0.11, 0.84, 0.38, 0.25 * ca));
+                    }
+                    g.icon('\u{E768}', pb, &f.icon14, (if is_hot { Color(0.11, 0.84, 0.38, 1.0) } else { T3 }).fade(ca));
+                }
+            });
+
+            // Scrollbar indicator
+            if total_content_h > list_h {
+                let sb_x = sx + sw - 5.0;
+                let sb_track = Rect::new(sb_x, list_y, 3.0, list_h);
+                g.fill_rrect(sb_track, 1.5, Color::white(0.04 * ca));
+                let bar_h = ((list_h / total_content_h) * list_h).max(18.0);
+                let max_scroll = total_content_h - list_h;
+                let scroll_frac = if max_scroll > 0.0 { (a.spotify_playlists_scroll / max_scroll).clamp(0.0, 1.0) } else { 0.0 };
+                let bar_y = list_y + scroll_frac * (list_h - bar_h);
+                let thumb = Rect::new(sb_x, bar_y, 3.0, bar_h);
+                g.fill_rrect(thumb, 1.5, Color::white(0.25 * ca));
+            }
+            return;
+        }
+        SpotifyView::Queue => {
+            if a.spotify_state.queue_loading && a.spotify_state.queue.is_empty() && a.spotify_state.queue_current.is_none() {
+                spinner(g, sx + sw * 0.5, 96.0, 16.0, a.spin_t, a.accent, ca);
+                g.text("Cargando cola de reproducci\u{00F3}n...", Rect::new(sx, 118.0, sw, 20.0), &f.small, T2.fade(ca), Align::Center);
+                return;
+            }
+
+            if a.spotify_state.queue.is_empty() && a.spotify_state.queue_current.is_none() {
+                let q_box = Rect::new(sx + 10.0, 60.0, sw - 20.0, 90.0);
+                g.fill_rrect(q_box, 12.0, Color::white(0.04 * ca));
+                g.icon('\u{EA55}', Rect::new(sx, 78.0, sw, 26.0), &f.icon22, Color(0.11, 0.84, 0.38, 0.8).fade(ca));
+                g.text("No hay m\u{00E1}s temas en cola", Rect::new(sx, 110.0, sw, 20.0), &f.body, T1.fade(ca), Align::Center);
+                g.text("Busc\u{00E1} una canci\u{00F3}n o reproduc\u{00ED} una playlist", Rect::new(sx, 128.0, sw, 18.0), &f.tiny, T3.fade(ca), Align::Center);
+                return;
+            }
+
+            let list_y = 38.0;
+            let list_h = 150.0;
+            let list_r = Rect::new(sx, list_y, sw, list_h);
+
+            let has_cur = a.spotify_state.queue_current.is_some();
+            let cur_section_h = if has_cur { 58.0 } else { 0.0 };
+            let has_upcoming = !a.spotify_state.queue.is_empty();
+            let upc_header_h = if has_upcoming { 20.0 } else { 0.0 };
+            let row_step = 37.0;
+            let row_h = 34.0;
+            let upcoming_h = a.spotify_state.queue.len() as f32 * row_step;
+            let total_content_h = (cur_section_h + upc_header_h + upcoming_h - 4.0).max(0.0);
+            let row_w = if total_content_h > list_h { sw - 10.0 } else { sw - 4.0 };
+
+            g.with_clip(list_r, || {
+                let mut cur_y = list_y - a.spotify_queue_scroll;
+
+                // 1. "SONANDO AHORA" Section
+                if let Some(cur) = &a.spotify_state.queue_current {
+                    if cur_y + 54.0 >= list_r.y && cur_y <= list_r.y + list_r.h {
+                        g.text("SONANDO AHORA", Rect::new(sx + 3.0, cur_y, 140.0, 14.0), &f.tiny, Color(0.11, 0.84, 0.38, 0.95 * ca), Align::Left);
+                        let card_r = Rect::new(sx + 2.0, cur_y + 15.0, row_w, row_h);
+                        g.fill_rrect(card_r, 8.0, Color(0.11, 0.84, 0.38, 0.12 * ca));
+                        g.stroke_rrect(card_r, 8.0, Color(0.11, 0.84, 0.38, 0.30 * ca), 1.0);
+
+                        let badge = Rect::new(card_r.x + 3.0, card_r.y + 4.0, 26.0, 26.0);
+                        g.fill_rrect(badge, 6.0, Color(0.11, 0.84, 0.38, 0.25 * ca));
+                        g.icon('\u{EC26}', badge, &f.icon14, Color(0.11, 0.84, 0.38, 1.0).fade(ca));
+
+                        let tx = card_r.x + 36.0;
+                        let tw = row_w - 82.0;
+                        g.text(&cur.name, Rect::new(tx, card_r.y + 2.0, tw, 17.0), &f.body, T1.fade(ca), Align::Left);
+                        let sub = if cur.artist.is_empty() { "Spotify" } else { &cur.artist };
+                        g.text(sub, Rect::new(tx, card_r.y + 18.0, tw, 14.0), &f.tiny, T2.fade(ca), Align::Left);
+
+                        if cur.duration_s > 0 {
+                            let dur_str = format!("{}:{:02}", cur.duration_s / 60, cur.duration_s % 60);
+                            g.text(&dur_str, Rect::new(card_r.x + row_w - 44.0, card_r.y + 10.0, 40.0, 14.0), &f.tiny, Color(0.11, 0.84, 0.38, 0.8 * ca), Align::Right);
+                        }
+                    }
+                    cur_y += 58.0;
+                }
+
+                // 2. "A CONTINUACIÓN" Section
+                if has_upcoming {
+                    if cur_y + 16.0 >= list_r.y && cur_y <= list_r.y + list_r.h {
+                        let header_txt = format!("A CONTINUACI\u{00D3}N ({})", a.spotify_state.queue.len());
+                        g.text(&header_txt, Rect::new(sx + 3.0, cur_y, 160.0, 14.0), &f.tiny, T3.fade(ca), Align::Left);
+                    }
+                    cur_y += 18.0;
+
+                    for (i, track) in a.spotify_state.queue.iter().enumerate() {
+                        let ry = cur_y;
+                        cur_y += row_step;
+
+                        if ry + row_h < list_r.y || ry > list_r.y + list_r.h {
+                            continue;
+                        }
+
+                        let rr = Rect::new(sx + 2.0, ry, row_w, row_h);
+                        let is_hot = hot(a, Act::SpotifyPlayQueue(i));
+                        hits.push(Hit { r: rr, act: Act::SpotifyPlayQueue(i) });
+                        if is_hot {
+                            g.fill_rrect(rr, 8.0, Color::white(0.06 * ca));
+                        }
+
+                        // Index badge
+                        let badge = Rect::new(rr.x + 3.0, rr.y + 4.0, 26.0, 26.0);
+                        g.fill_rrect(badge, 6.0, Color::white(0.06 * ca));
+                        let idx_str = format!("{}", i + 1);
+                        g.text(&idx_str, Rect::new(badge.x, badge.y + 5.0, badge.w, 16.0), &f.tiny, (if is_hot { Color(0.11, 0.84, 0.38, 1.0) } else { T2 }).fade(ca), Align::Center);
+
+                        let tx = rr.x + 36.0;
+                        let tw = row_w - 82.0;
+                        g.text(&track.name, Rect::new(tx, rr.y + 2.0, tw, 17.0), &f.body, (if is_hot { Color(0.11, 0.84, 0.38, 1.0) } else { T1 }).fade(ca), Align::Left);
+                        let sub = if track.artist.is_empty() { "Spotify" } else { &track.artist };
+                        g.text(sub, Rect::new(tx, rr.y + 18.0, tw, 14.0), &f.tiny, T3.fade(ca), Align::Left);
+
+                        // Right side: Duration or Hover Play button
+                        let right_box = Rect::new(rr.x + row_w - 38.0, rr.y + 4.0, 34.0, 26.0);
+                        if is_hot {
+                            let pb = Rect::new(rr.x + row_w - 28.0, rr.y + 4.0, 26.0, 26.0);
+                            g.fill_rrect(pb, 13.0, Color(0.11, 0.84, 0.38, 0.25 * ca));
+                            g.icon('\u{E768}', pb, &f.icon14, Color(0.11, 0.84, 0.38, 1.0).fade(ca));
+                        } else if track.duration_s > 0 {
+                            let dur_str = format!("{}:{:02}", track.duration_s / 60, track.duration_s % 60);
+                            g.text(&dur_str, Rect::new(right_box.x, right_box.y + 6.0, right_box.w, 14.0), &f.tiny, T3.fade(ca), Align::Right);
+                        }
+                    }
+                }
+            });
+
+            // Scrollbar
+            if total_content_h > list_h {
+                let sb_x = sx + sw - 5.0;
+                let track_bg = Rect::new(sb_x, list_y, 3.0, list_h);
+                g.fill_rrect(track_bg, 1.5, Color::white(0.06 * ca));
+
+                let bar_h = ((list_h / total_content_h) * list_h).max(18.0);
+                let scroll_ratio = a.spotify_queue_scroll / (total_content_h - list_h);
+                let bar_y = list_y + scroll_ratio * (list_h - bar_h);
+                let thumb = Rect::new(sb_x, bar_y, 3.0, bar_h);
+                g.fill_rrect(thumb, 1.5, Color::white(0.25 * ca));
+            }
+            return;
+        }
+        SpotifyView::Connect => {
+            if a.spotify_state.devices_loading && a.spotify_state.devices.is_empty() {
+                spinner(g, sx + sw * 0.5, 96.0, 16.0, a.spin_t, a.accent, ca);
+                g.text("Buscando dispositivos Spotify Connect...", Rect::new(sx, 118.0, sw, 20.0), &f.small, T2.fade(ca), Align::Center);
+                return;
+            }
+
+            if a.spotify_state.devices.is_empty() {
+                let c_box = Rect::new(sx + 10.0, 60.0, sw - 20.0, 90.0);
+                g.fill_rrect(c_box, 12.0, Color::white(0.04 * ca));
+                g.icon('\u{E7F4}', Rect::new(sx, 78.0, sw, 26.0), &f.icon22, Color(0.11, 0.84, 0.38, 0.8).fade(ca));
+                g.text("No se encontraron dispositivos", Rect::new(sx, 110.0, sw, 20.0), &f.body, T1.fade(ca), Align::Center);
+                g.text("Abr\u{00ED} Spotify en tu cel, PC o Smart TV", Rect::new(sx, 128.0, sw, 18.0), &f.tiny, T3.fade(ca), Align::Center);
+                return;
+            }
+
+            let list_y = 38.0;
+            let list_h = 150.0;
+            let list_r = Rect::new(sx, list_y, sw, list_h);
+
+            let row_h = 40.0;
+            let row_step = 44.0;
+            let n_total = a.spotify_state.devices.len();
+            let total_content_h = (n_total as f32 * row_step - 4.0).max(0.0);
+            let row_w = if total_content_h > list_h { sw - 10.0 } else { sw - 4.0 };
+
+            g.with_clip(list_r, || {
+                for (i, dev) in a.spotify_state.devices.iter().enumerate() {
+                    let ry = list_y + i as f32 * row_step - a.spotify_devices_scroll;
+                    if ry + row_h < list_r.y || ry > list_r.y + list_r.h {
+                        continue;
+                    }
+
+                    let rr = Rect::new(sx + 2.0, ry, row_w, row_h);
+                    let is_hot = hot(a, Act::SpotifyTransferDevice(i));
+                    hits.push(Hit { r: rr, act: Act::SpotifyTransferDevice(i) });
+
+                    let is_act = dev.is_active;
+
+                    // Row background
+                    if is_act {
+                        g.fill_rrect(rr, 8.0, Color(0.11, 0.84, 0.38, 0.12 * ca));
+                        g.stroke_rrect(rr, 8.0, Color(0.11, 0.84, 0.38, 0.35 * ca), 1.0);
+                    } else if is_hot {
+                        g.fill_rrect(rr, 8.0, Color::white(0.06 * ca));
+                    }
+
+                    // Device type icon glyph
+                    let icon_ch = match dev.device_type.to_lowercase().as_str() {
+                        "computer" => '\u{E7F8}',
+                        "smartphone" => '\u{E8EA}',
+                        "tv" => '\u{E7F4}',
+                        "speaker" => '\u{E7F5}',
+                        "castaudio" | "audiodongle" => '\u{E95A}',
+                        _ => '\u{E7F4}',
+                    };
+
+                    // Device icon badge
+                    let badge = Rect::new(rr.x + 4.0, rr.y + 6.0, 28.0, 28.0);
+                    let badge_bg = if is_act { Color(0.11, 0.84, 0.38, 0.25 * ca) } else { Color::white(0.06 * ca) };
+                    let icon_col = if is_act { Color(0.11, 0.84, 0.38, 1.0) } else if is_hot { T1 } else { T2 };
+                    g.fill_rrect(badge, 6.0, badge_bg);
+                    g.icon(icon_ch, badge, &f.icon14, icon_col.fade(ca));
+
+                    let tx = rr.x + 40.0;
+                    let tw = row_w - 110.0;
+                    let title_col = if is_act { Color(0.11, 0.84, 0.38, 1.0) } else { T1 };
+                    g.text(&dev.name, Rect::new(tx, rr.y + 4.0, tw, 18.0), &f.body, title_col.fade(ca), Align::Left);
+
+                    let sub_txt = if is_act {
+                        if dev.supports_volume {
+                            format!("Reproduciendo ahora \u{00B7} Vol {}%", dev.volume_percent)
+                        } else {
+                            "Reproduciendo ahora".to_string()
+                        }
+                    } else {
+                        format!("{} \u{00B7} Clic para transferir", dev.device_type)
+                    };
+                    let sub_col = if is_act { Color(0.11, 0.84, 0.38, 0.85 * ca) } else { T3.fade(ca) };
+                    g.text(&sub_txt, Rect::new(tx, rr.y + 22.0, tw, 14.0), &f.tiny, sub_col, Align::Left);
+
+                    // Right side action indicator or active pill
+                    let rb = Rect::new(rr.x + row_w - 65.0, rr.y + 10.0, 60.0, 20.0);
+                    if is_act {
+                        // "Activo" Pill
+                        g.fill_rrect(rb, 10.0, Color(0.11, 0.84, 0.38, 0.20 * ca));
+                        g.text("ACTIVO", rb, &f.tiny, Color(0.11, 0.84, 0.38, 1.0).fade(ca), Align::Center);
+                    } else if is_hot {
+                        // "Pasar" Pill
+                        g.fill_rrect(rb, 10.0, Color::white(0.12 * ca));
+                        g.text("PASAR", rb, &f.tiny, T1.fade(ca), Align::Center);
+                    }
+                }
+            });
+
+            // Scrollbar
+            if total_content_h > list_h {
+                let sb_x = sx + sw - 5.0;
+                let track_bg = Rect::new(sb_x, list_y, 3.0, list_h);
+                g.fill_rrect(track_bg, 1.5, Color::white(0.06 * ca));
+
+                let bar_h = ((list_h / total_content_h) * list_h).max(18.0);
+                let scroll_ratio = a.spotify_devices_scroll / (total_content_h - list_h);
+                let bar_y = list_y + scroll_ratio * (list_h - bar_h);
+                let thumb = Rect::new(sb_x, bar_y, 3.0, bar_h);
+                g.fill_rrect(thumb, 1.5, Color::white(0.25 * ca));
+            }
+            return;
+        }
+        SpotifyView::Detail => {
+            if a.spotify_state.detail_loading {
+                spinner(g, sx + sw * 0.5, 96.0, 16.0, a.spin_t, a.accent, ca);
+                g.text("Cargando detalle de Spotify...", Rect::new(sx, 118.0, sw, 20.0), &f.small, T2.fade(ca), Align::Center);
+                return;
+            }
+
+            let Some(ref detail) = a.spotify_state.detail_view else {
+                g.text("No hay detalle seleccionado", Rect::new(sx, 100.0, sw, 20.0), &f.body, T2.fade(ca), Align::Center);
+                return;
+            };
+
+            match detail {
+                crate::spotify::DetailViewKind::Album { name, artist, year, tracks, .. } => {
+                    // Header Card
+                    let header_r = Rect::new(sx + 4.0, 36.0, sw - 8.0, 42.0);
+                    g.fill_rrect(header_r, 8.0, Color::white(0.04 * ca));
+
+                    let icon_r = Rect::new(header_r.x + 6.0, header_r.y + 6.0, 30.0, 30.0);
+                    g.fill_rrect(icon_r, 6.0, Color(0.11, 0.84, 0.38, 0.20 * ca));
+                    g.icon('\u{E93C}', icon_r, &f.icon18, Color(0.11, 0.84, 0.38, 1.0).fade(ca));
+
+                    let title_w = header_r.w - 150.0;
+                    g.text(name, Rect::new(header_r.x + 42.0, header_r.y + 4.0, title_w, 16.0), &f.body, T1.fade(ca), Align::Left);
+                    let sub_str = if year.is_empty() {
+                        format!("{} \u{2022} {} canciones", artist, tracks.len())
+                    } else {
+                        format!("{} \u{2022} {} \u{2022} {} canciones", artist, year, tracks.len())
+                    };
+                    g.text(&sub_str, Rect::new(header_r.x + 42.0, header_r.y + 22.0, title_w, 14.0), &f.tiny, T3.fade(ca), Align::Left);
+
+                    // Green "Reproducir" button
+                    let play_all_r = Rect::new(header_r.x + header_r.w - 100.0, header_r.y + 8.0, 94.0, 26.0);
+                    hits.push(Hit { r: play_all_r, act: Act::SpotifyPlayDetail });
+                    let is_hot_play_all = hot(a, Act::SpotifyPlayDetail);
+                    g.fill_rrect(play_all_r, 13.0, Color(0.11, 0.84, 0.38, if is_hot_play_all { 0.95 } else { 0.85 } * ca));
+                    g.icon('\u{E768}', Rect::new(play_all_r.x + 8.0, play_all_r.y + 6.0, 14.0, 14.0), &f.icon14, Color(0.0, 0.0, 0.0, 1.0));
+                    g.text("Reproducir", Rect::new(play_all_r.x + 24.0, play_all_r.y + 5.0, 64.0, 16.0), &f.tiny, Color(0.0, 0.0, 0.0, 1.0), Align::Left);
+
+                    // Tracklist
+                    let list_y = 82.0;
+                    let list_h = 106.0;
+                    let list_r = Rect::new(sx + 4.0, list_y, sw - 8.0, list_h);
+
+                    let row_h = 26.0;
+                    let row_step = 29.0;
+                    let total_content_h = (tracks.len() as f32 * row_step - 3.0).max(0.0);
+                    let row_w = if total_content_h > list_h { sw - 14.0 } else { sw - 8.0 };
+
+                    g.with_clip(list_r, || {
+                        for (idx, track) in tracks.iter().enumerate() {
+                            let ry = list_y - a.spotify_detail_scroll + idx as f32 * row_step;
+                            if ry + row_h < list_r.y || ry > list_r.y + list_r.h {
+                                continue;
+                            }
+                            let row_r = Rect::new(sx + 4.0, ry, row_w, row_h);
+                            let is_hot_row = hot(a, Act::SpotifyPlayDetailTrack(idx));
+                            g.fill_rrect(row_r, 5.0, Color::white(if is_hot_row { 0.08 } else { 0.02 } * ca));
+
+                            let hit_top = ry.max(list_r.y);
+                            let hit_bot = (ry + row_h).min(list_r.y + list_r.h);
+                            if hit_bot > hit_top {
+                                hits.push(Hit { r: Rect::new(row_r.x, hit_top, row_r.w, hit_bot - hit_top), act: Act::SpotifyPlayDetailTrack(idx) });
+                            }
+
+                            // Track Number
+                            let num_str = format!("{}", idx + 1);
+                            g.text(&num_str, Rect::new(row_r.x + 4.0, row_r.y + 5.0, 20.0, 16.0), &f.tiny, T3.fade(ca), Align::Center);
+
+                            // Track Title
+                            let info_w = row_r.w - 80.0;
+                            g.text(&track.name, Rect::new(row_r.x + 28.0, row_r.y + 5.0, info_w, 16.0), &f.small, T1.fade(ca), Align::Left);
+
+                            // Duration
+                            let dur_str = fmt_time(track.duration_s as f64);
+                            g.text(&dur_str, Rect::new(row_r.x + row_r.w - 55.0, row_r.y + 5.0, 48.0, 16.0), &f.tiny, T3.fade(ca), Align::Right);
+
+                            // Play on hover
+                            if is_hot_row {
+                                g.icon('\u{E768}', Rect::new(row_r.x + 6.0, row_r.y + 6.0, 14.0, 14.0), &f.icon14, Color(0.11, 0.84, 0.38, 1.0).fade(ca));
+                            }
+                        }
+                    });
+
+                    // Scrollbar
+                    if total_content_h > list_h {
+                        let sb_x = sx + sw - 6.0;
+                        let sb_track = Rect::new(sb_x, list_y, 3.0, list_h);
+                        g.fill_rrect(sb_track, 1.5, Color::white(0.04 * ca));
+                        let bar_h = ((list_h / total_content_h) * list_h).max(18.0);
+                        let max_scroll = total_content_h - list_h;
+                        let scroll_frac = if max_scroll > 0.0 { (a.spotify_detail_scroll / max_scroll).clamp(0.0, 1.0) } else { 0.0 };
+                        let bar_y = list_y + scroll_frac * (list_h - bar_h);
+                        let thumb = Rect::new(sb_x, bar_y, 3.0, bar_h);
+                        g.fill_rrect(thumb, 1.5, Color::white(0.25 * ca));
+                    }
+                }
+                crate::spotify::DetailViewKind::Artist { name, top_tracks, albums, .. } => {
+                    // Header Card
+                    let header_r = Rect::new(sx + 4.0, 36.0, sw - 8.0, 42.0);
+                    g.fill_rrect(header_r, 8.0, Color::white(0.04 * ca));
+
+                    let icon_r = Rect::new(header_r.x + 6.0, header_r.y + 6.0, 30.0, 30.0);
+                    g.fill_rrect(icon_r, 15.0, Color(0.11, 0.84, 0.38, 0.20 * ca));
+                    g.icon('\u{E77B}', icon_r, &f.icon18, Color(0.11, 0.84, 0.38, 1.0).fade(ca));
+
+                    let title_w = header_r.w - 150.0;
+                    g.text(name, Rect::new(header_r.x + 42.0, header_r.y + 4.0, title_w, 16.0), &f.body, T1.fade(ca), Align::Left);
+                    let sub_str = format!("Artista \u{2022} {} temas populares", top_tracks.len());
+                    g.text(&sub_str, Rect::new(header_r.x + 42.0, header_r.y + 22.0, title_w, 14.0), &f.tiny, T3.fade(ca), Align::Left);
+
+                    // Green "Reproducir" button
+                    let play_all_r = Rect::new(header_r.x + header_r.w - 100.0, header_r.y + 8.0, 94.0, 26.0);
+                    hits.push(Hit { r: play_all_r, act: Act::SpotifyPlayDetail });
+                    let is_hot_play_all = hot(a, Act::SpotifyPlayDetail);
+                    g.fill_rrect(play_all_r, 13.0, Color(0.11, 0.84, 0.38, if is_hot_play_all { 0.95 } else { 0.85 } * ca));
+                    g.icon('\u{E768}', Rect::new(play_all_r.x + 8.0, play_all_r.y + 6.0, 14.0, 14.0), &f.icon14, Color(0.0, 0.0, 0.0, 1.0));
+                    g.text("Reproducir", Rect::new(play_all_r.x + 24.0, play_all_r.y + 5.0, 64.0, 16.0), &f.tiny, Color(0.0, 0.0, 0.0, 1.0), Align::Left);
+
+                    // Content: Top Tracks + Discography
+                    let list_y = 82.0;
+                    let list_h = 106.0;
+                    let list_r = Rect::new(sx + 4.0, list_y, sw - 8.0, list_h);
+
+                    let total_content_h = (18.0 + top_tracks.len() as f32 * 29.0
+                        + if albums.is_empty() { 0.0 } else { 18.0 + albums.len() as f32 * 34.0 }).max(0.0);
+                    let row_w = if total_content_h > list_h { sw - 14.0 } else { sw - 8.0 };
+
+                    g.with_clip(list_r, || {
+                        let mut cur_y = list_y - a.spotify_detail_scroll;
+
+                        // Section 1: Canciones Populares
+                        if cur_y + 16.0 >= list_r.y && cur_y <= list_r.y + list_r.h {
+                            g.text("POPULARES", Rect::new(sx + 6.0, cur_y + 2.0, row_w, 14.0), &f.tiny, Color(0.11, 0.84, 0.38, 0.9 * ca), Align::Left);
+                        }
+                        cur_y += 18.0;
+
+                        for (idx, track) in top_tracks.iter().enumerate() {
+                            let ry = cur_y;
+                            let rh = 26.0;
+                            cur_y += 29.0;
+                            if ry + rh < list_r.y || ry > list_r.y + list_r.h {
+                                continue;
+                            }
+                            let row_r = Rect::new(sx + 4.0, ry, row_w, rh);
+                            let is_hot_row = hot(a, Act::SpotifyPlayDetailTrack(idx));
+                            g.fill_rrect(row_r, 5.0, Color::white(if is_hot_row { 0.08 } else { 0.02 } * ca));
+
+                            let hit_top = ry.max(list_r.y);
+                            let hit_bot = (ry + rh).min(list_r.y + list_r.h);
+                            if hit_bot > hit_top {
+                                hits.push(Hit { r: Rect::new(row_r.x, hit_top, row_r.w, hit_bot - hit_top), act: Act::SpotifyPlayDetailTrack(idx) });
+                            }
+
+                            let num_str = format!("{}", idx + 1);
+                            g.text(&num_str, Rect::new(row_r.x + 4.0, row_r.y + 5.0, 20.0, 16.0), &f.tiny, T3.fade(ca), Align::Center);
+
+                            let info_w = row_r.w - 80.0;
+                            g.text(&track.name, Rect::new(row_r.x + 28.0, row_r.y + 5.0, info_w, 16.0), &f.small, T1.fade(ca), Align::Left);
+
+                            let dur_str = fmt_time(track.duration_s as f64);
+                            g.text(&dur_str, Rect::new(row_r.x + row_r.w - 55.0, row_r.y + 5.0, 48.0, 16.0), &f.tiny, T3.fade(ca), Align::Right);
+
+                            if is_hot_row {
+                                g.icon('\u{E768}', Rect::new(row_r.x + 6.0, row_r.y + 6.0, 14.0, 14.0), &f.icon14, Color(0.11, 0.84, 0.38, 1.0).fade(ca));
+                            }
+                        }
+
+                        // Section 2: Discografía / Álbumes
+                        if !albums.is_empty() {
+                            if cur_y + 16.0 >= list_r.y && cur_y <= list_r.y + list_r.h {
+                                g.text("\u{00C1}LBUMES Y DISCOGRAF\u{00CD}A", Rect::new(sx + 6.0, cur_y + 2.0, row_w, 14.0), &f.tiny, Color(0.11, 0.84, 0.38, 0.9 * ca), Align::Left);
+                            }
+                            cur_y += 18.0;
+
+                            for (idx, alb) in albums.iter().enumerate() {
+                                let ry = cur_y;
+                                let rh = 31.0;
+                                cur_y += 34.0;
+                                if ry + rh < list_r.y || ry > list_r.y + list_r.h {
+                                    continue;
+                                }
+                                let row_r = Rect::new(sx + 4.0, ry, row_w, rh);
+                                let is_hot_row = hot(a, Act::SpotifyOpenAlbum(idx));
+                                g.fill_rrect(row_r, 5.0, Color::white(if is_hot_row { 0.08 } else { 0.02 } * ca));
+
+                                let hit_top = ry.max(list_r.y);
+                                let hit_bot = (ry + rh).min(list_r.y + list_r.h);
+                                if hit_bot > hit_top {
+                                    hits.push(Hit { r: Rect::new(row_r.x, hit_top, row_r.w, hit_bot - hit_top), act: Act::SpotifyOpenAlbum(idx) });
+                                }
+
+                                let icon_box = Rect::new(row_r.x + 5.0, row_r.y + 4.0, 23.0, 23.0);
+                                g.fill_rrect(icon_box, 4.0, Color::white(0.06 * ca));
+                                g.icon('\u{E93C}', icon_box, &f.icon14, Color(0.11, 0.84, 0.38, 1.0).fade(ca));
+
+                                let info_w = row_r.w - 65.0;
+                                g.text(&alb.name, Rect::new(row_r.x + 32.0, row_r.y + 2.0, info_w, 14.0), &f.small, T1.fade(ca), Align::Left);
+                                let sub_alb = if alb.year.is_empty() {
+                                    format!("{} temas", alb.track_count)
+                                } else {
+                                    format!("{} \u{2022} {} temas", alb.year, alb.track_count)
+                                };
+                                g.text(&sub_alb, Rect::new(row_r.x + 32.0, row_r.y + 16.0, info_w, 12.0), &f.tiny, T3.fade(ca), Align::Left);
+
+                                g.icon('\u{E76C}', Rect::new(row_r.x + row_r.w - 22.0, row_r.y + 8.0, 14.0, 14.0), &f.icon14, (if is_hot_row { T1 } else { T3 }).fade(ca));
+                            }
+                        }
+                    });
+
+                    // Scrollbar
+                    if total_content_h > list_h {
+                        let sb_x = sx + sw - 6.0;
+                        let sb_track = Rect::new(sb_x, list_y, 3.0, list_h);
+                        g.fill_rrect(sb_track, 1.5, Color::white(0.04 * ca));
+                        let bar_h = ((list_h / total_content_h) * list_h).max(18.0);
+                        let max_scroll = total_content_h - list_h;
+                        let scroll_frac = if max_scroll > 0.0 { (a.spotify_detail_scroll / max_scroll).clamp(0.0, 1.0) } else { 0.0 };
+                        let bar_y = list_y + scroll_frac * (list_h - bar_h);
+                        let thumb = Rect::new(sb_x, bar_y, 3.0, bar_h);
+                        g.fill_rrect(thumb, 1.5, Color::white(0.25 * ca));
+                    }
+                }
+            }
+            return;
+        }
+        SpotifyView::Current => {}
+    }
+
+    let cy = 113.0;
+    let stage_clip = Rect::new(sx, 38.0, sw, 150.0);
+
+    if !m.has_track() {
+        g.icon('\u{E8D6}', Rect::new(sx, cy - 26.0, sw, 26.0), &f.icon22, T3.fade(ca));
+        g.text("Sin reproducci\u{00F3}n activa", Rect::new(sx, cy + 2.0, sw, 20.0), &f.body, T2.fade(ca), Align::Center);
+        g.text("Inici\u{00E1} Spotify o busc\u{00E1} un tema arriba", Rect::new(sx, cy + 22.0, sw, 16.0), &f.tiny, T3.fade(ca), Align::Center);
+        let diag_r = Rect::new(sx + sw * 0.5 - 75.0, cy + 42.0, 150.0, 22.0);
+        hits.push(Hit { r: diag_r, act: Act::LyricsCopyDiag });
+        let hot = a.hot == Some(Act::LyricsCopyDiag);
+        let bg_a = if hot { 0.26 } else { 0.12 };
+        g.fill_rrect(diag_r, 11.0, Color::white(bg_a * ca));
+        g.text("\u{E8C8} Diagn\u{00F3}stico SMTC", diag_r, &f.tiny, if hot { Color::white(1.0 * ca) } else { T2.fade(ca) }, Align::Center);
+    } else if a.lyrics_data.loading {
+        spinner(g, sx + sw * 0.5, cy - 12.0, 18.0, a.spin_t, a.accent, ca);
+        g.text("Sincronizando letra con LRCLIB...", Rect::new(sx, cy + 12.0, sw, 20.0), &f.small, T2.fade(ca), Align::Center);
+    } else if a.lyrics_data.not_found {
+        g.icon('\u{E8D6}', Rect::new(sx, cy - 26.0, sw, 26.0), &f.icon22, T3.fade(ca));
+        g.text("Letra no disponible para esta canci\u{00F3}n", Rect::new(sx, cy + 2.0, sw, 20.0), &f.body, T2.fade(ca), Align::Center);
+        let diag_r = Rect::new(sx + sw * 0.5 - 75.0, cy + 26.0, 150.0, 22.0);
+        hits.push(Hit { r: diag_r, act: Act::LyricsCopyDiag });
+        let hot = a.hot == Some(Act::LyricsCopyDiag);
+        let bg_a = if hot { 0.26 } else { 0.12 };
+        g.fill_rrect(diag_r, 11.0, Color::white(bg_a * ca));
+        g.text("\u{E8C8} Copiar diagn\u{00F3}stico", diag_r, &f.tiny, if hot { Color::white(1.0 * ca) } else { T2.fade(ca) }, Align::Center);
+    } else if !a.lyrics_data.synced.is_empty() {
+        let lines = &a.lyrics_data.synced;
+        let n = lines.len();
+        let scroll = a.lyrics_scroll.clamp(0.0, (n.saturating_sub(1)) as f32);
+        let is_manual = a.lyrics_manual_scroll_until.map(|t| std::time::Instant::now() < t).unwrap_or(false);
+        let max_chars = ((sw - 34.0) / 8.8).floor().max(24.0) as usize;
+
+        let min_i = ((scroll - 4.0).floor() as isize).max(0) as usize;
+        let max_i = ((scroll + 4.0).ceil() as isize).min((n - 1) as isize) as usize;
+
+        // Precompute wrapped sublines and exact block heights for the visible window so lines NEVER overlap
+        let mut items: Vec<(usize, Vec<String>, f32, f32, bool)> = Vec::with_capacity(max_i - min_i + 1);
+        for i in min_i..=max_i {
+            let dist = (i as f32 - scroll).abs();
+            let is_active = dist < 0.55;
+            let wrapped = wrap_lyric_line(lines[i].text.trim(), max_chars);
+            let n_sub = wrapped.len().max(1);
+            let sub_h = if is_active {
+                if n_sub <= 1 { 24.0 } else { 20.5 }
+            } else if n_sub <= 1 {
+                20.0
+            } else {
+                17.5
+            };
+            let gap = if is_active { 10.0 } else { 8.0 };
+            let block_h = n_sub as f32 * sub_h + gap;
+            items.push((i, wrapped, sub_h, block_h, is_active));
+        }
+
+        // Compute cumulative Y centers from min_i..=max_i, then shift so `scroll` sits at `cy`
+        let mut centers = vec![0.0f32; items.len()];
+        for idx in 1..items.len() {
+            centers[idx] = centers[idx - 1] + 0.5 * items[idx - 1].3 + 0.5 * items[idx].3;
+        }
+        let s_floor = (scroll.floor() as usize).clamp(min_i, max_i) - min_i;
+        let s_ceil = (scroll.ceil() as usize).clamp(min_i, max_i) - min_i;
+        let frac = scroll - scroll.floor();
+        let scroll_center = centers[s_floor] + (centers[s_ceil] - centers[s_floor]) * frac;
+        let y_shift = cy - scroll_center;
+
+        g.with_clip(stage_clip, || {
+            for (k, (i, wrapped, sub_h, block_h, is_active)) in items.iter().enumerate() {
+                let i = *i;
+                let sub_h = *sub_h;
+                let y = centers[k] + y_shift;
+                let dist = (i as f32 - scroll).abs();
+                let n_sub = wrapped.len();
+                let content_h = n_sub as f32 * sub_h;
+                let start_y = y - content_h * 0.5;
+
+                if y + *block_h * 0.5 < stage_clip.y || y - *block_h * 0.5 > stage_clip.y + stage_clip.h {
+                    continue;
+                }
+
+                let line_rect = Rect::new(sx + 8.0, start_y - 2.0, sw - 16.0, content_h + 4.0);
+                if line_rect.y + line_rect.h > stage_clip.y + 2.0 && line_rect.y < stage_clip.y + stage_clip.h - 2.0 {
+                    hits.push(Hit { r: line_rect, act: Act::SeekLyric(i) });
+                }
+                let is_hot = a.hot == Some(Act::SeekLyric(i));
+
+                if is_hot {
+                    g.fill_rrect(line_rect, 6.0, Color::white(0.09 * ca));
+                }
+
+                if *is_active {
+                    let font = if n_sub <= 2 { &f.lyric_active } else { &f.lyric_near };
+                    for (j, sub_text) in wrapped.iter().enumerate() {
+                        let ry = start_y + j as f32 * sub_h;
+                        g.text(sub_text, Rect::new(sx + 14.0, ry, sw - 28.0, sub_h), font, Color::white(0.98 * ca), Align::Left);
+                    }
+                } else {
+                    let base_alpha = ((2.3 - dist) / 1.75).clamp(0.0, 1.0) * 0.44;
+                    let alpha = if is_hot { 0.90 } else { base_alpha };
+                    if alpha > 0.04 {
+                        let font = if dist < 1.45 || is_hot { &f.lyric_near } else { &f.lyric_far };
+                        for (j, sub_text) in wrapped.iter().enumerate() {
+                            let ry = start_y + j as f32 * sub_h;
+                            g.text(sub_text, Rect::new(sx + 14.0, ry, sw - 28.0, sub_h), font, Color::white(alpha * ca), Align::Left);
+                        }
+                    }
+                }
+            }
+        });
+
+        if is_manual {
+            let sync_r = Rect::new(sx + sw - 96.0, stage_clip.y + stage_clip.h - 22.0, 90.0, 20.0);
+            hits.push(Hit { r: sync_r, act: Act::ResumeLyricsSync });
+            let hot_sync = a.hot == Some(Act::ResumeLyricsSync);
+            let bg_a = if hot_sync { 0.28 } else { 0.16 };
+            g.fill_rrect(sync_r, 10.0, Color::white(bg_a * ca));
+            g.text("Sincronizar", sync_r, &f.tiny, if hot_sync { Color::white(1.0 * ca) } else { T2.fade(ca) }, Align::Center);
+        }
+    } else if !a.lyrics_data.plain.is_empty() {
+        let max_chars = ((sw - 34.0) / 8.5).floor().max(24.0) as usize;
+        g.with_clip(stage_clip, || {
+            let mut y = stage_clip.y + 10.0;
+            for line in a.lyrics_data.plain.iter().take(6) {
+                for sub in wrap_lyric_line(line, max_chars) {
+                    if y + 20.0 > stage_clip.y + stage_clip.h {
+                        break;
+                    }
+                    g.text(&sub, Rect::new(sx + 14.0, y, sw - 28.0, 20.0), &f.lyric_near, T2.fade(ca), Align::Left);
+                    y += 22.0;
+                }
+            }
+        });
     }
 }

@@ -159,7 +159,7 @@ impl App {
             }
             BarAct::Volume => self.read_volume(),
             BarAct::Brightness => sys::brightness_load(self.hwnd.0 as isize),
-            BarAct::Battery | BarAct::Clock => {}
+            BarAct::Battery | BarAct::Clock | BarAct::SpotifyLike | BarAct::SpotifyConnect => {}
         }
         let _ = self.radio.tx.send(crate::radio::Req::Refresh);
         let Some(p) = self.pop.as_mut() else { return };
@@ -875,6 +875,7 @@ impl App {
                 ops.push(link("Battery settings\u{2026}", "ms-settings:batterysaver", y));
                 y += 36.0;
             }
+            BarAct::SpotifyLike | BarAct::SpotifyConnect => {}
             BarAct::Clock => {
                 ops.push(Box::new({
                     let t = format!("{}, {} {}", DAYS_LONG[(wday % 7) as usize], day, MONTHS[(month.max(1) as usize - 1) % 12]);

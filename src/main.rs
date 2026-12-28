@@ -22,6 +22,10 @@ mod pop;
 #[cfg(windows)]
 mod media;
 #[cfg(windows)]
+mod spotify;
+#[cfg(windows)]
+mod lyrics;
+#[cfg(windows)]
 mod radio;
 mod store;
 #[cfg(windows)]

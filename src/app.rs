@@ -133,17 +133,27 @@ pub enum Page {
     Power,
 }
 
-pub const PAGES: [Page; 9] = [
+pub const PAGES: [Page; 8] = [
     Page::Media,
-    Page::Controls,
+    Page::Apps,
+    Page::Shelf,
+    Page::Clipboard,
     Page::Tasks,
     Page::Stats,
-    Page::Clipboard,
-    Page::Shelf,
-    Page::Apps,
-    Page::Game,
+    Page::Controls,
     Page::Power,
 ];
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum SpotifyView {
+    #[default]
+    Current,
+    Search,
+    Playlists,
+    Queue,
+    Connect,
+    Detail,
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Act {
@@ -153,6 +163,34 @@ pub enum Act {
     Prev,
     PlayPause,
     Next,
+    SpotifyLike,
+    SpotifyToggleShuffle,
+    SpotifyOpenApp,
+    ToggleLyrics,
+    SpotifyTab(SpotifyView),
+    SpotifySelectSearchFilter(crate::spotify::SearchFilter),
+    SpotifyOpenAlbum(usize),
+    SpotifyOpenArtist(usize),
+    SpotifyOpenCurrentAlbum,
+    SpotifyOpenCurrentArtist,
+    SpotifyDetailBack,
+    SpotifyPlayDetail,
+    SpotifyPlayDetailTrack(usize),
+    SpotifyPlay(usize),
+    SpotifyPlayPlaylist(usize),
+    SpotifyRefreshPlaylists,
+    SpotifyPlayQueue(usize),
+    SpotifyRefreshQueue,
+    SpotifyTransferDevice(usize),
+    SpotifyRefreshDevices,
+    SpotifyQueue(usize),
+    SpotifyLikeTrack(usize),
+    SpotifyStartAuth,
+    SpotifyCopyAuthUrl,
+    SpotifySearchClear,
+    SeekLyric(usize),
+    ResumeLyricsSync,
+    LyricsCopyDiag,
     Seek,
     Quick(u8),
     ClipItem(usize),
@@ -307,8 +345,25 @@ pub struct App {
 
     // media
     pub media: media::Handle,
+    pub spotify: crate::spotify::SpotifyHandle,
+    pub spotify_state: crate::spotify::SpotifyState,
+    pub lyrics: crate::lyrics::LyricsHandle,
+    pub lyrics_data: crate::lyrics::LyricsData,
+    pub lyrics_open: bool,
+    pub spotify_view: SpotifyView,
+    pub spotify_prev_view: SpotifyView,
+    pub spotify_search_query: String,
+    pub spotify_search_scroll: f32,
+    pub spotify_playlists_scroll: f32,
+    pub spotify_queue_scroll: f32,
+    pub spotify_devices_scroll: f32,
+    pub spotify_detail_scroll: f32,
+    pub lyrics_scroll: f32,
+    pub lyrics_target_scroll: f32,
+    pub lyrics_manual_scroll_until: Option<Instant>,
     pub mstate: MediaState,
     pub art: Option<ID2D1Bitmap>,
+    pub art_blur: Option<ID2D1Bitmap>,
     art_bytes: Option<Arc<Vec<u8>>>,
     art_gen: u64,
     pub accent: Color,
@@ -457,6 +512,8 @@ impl App {
         let max_w = ((EXP_W + MARGIN) * scale).ceil() as i32 + 2;
         let max_h = ((EXP_H + MARGIN) * scale).ceil() as i32 + 2;
         let gfx = Gfx::new(max_w, max_h, scale)?;
+        let sp = crate::spotify::start(hwnd.0 as isize);
+        let sp_st = sp.state.lock().map(|s| s.clone()).unwrap_or_default();
         let mut a = App {
             hwnd,
             gfx,
@@ -499,8 +556,25 @@ impl App {
             seek_frac: None,
             tracking: false,
             media: media::start(hwnd.0 as isize),
+            spotify: sp,
+            spotify_state: sp_st,
+            lyrics: crate::lyrics::start(hwnd.0 as isize),
+            lyrics_data: crate::lyrics::LyricsData::default(),
+            lyrics_open: false,
+            spotify_view: SpotifyView::default(),
+            spotify_prev_view: SpotifyView::default(),
+            spotify_search_query: String::new(),
+            spotify_search_scroll: 0.0,
+            spotify_playlists_scroll: 0.0,
+            spotify_queue_scroll: 0.0,
+            spotify_devices_scroll: 0.0,
+            spotify_detail_scroll: 0.0,
+            lyrics_scroll: 0.0,
+            lyrics_target_scroll: 0.0,
+            lyrics_manual_scroll_until: None,
             mstate: MediaState::default(),
             art: None,
+            art_blur: None,
             art_bytes: None,
             art_gen: 0,
             accent: DEFAULT_ACCENT,
@@ -939,6 +1013,7 @@ impl App {
                 Page::Game if self.hub.is_playing() => 16,
                 Page::Stats => 1000,
                 Page::Apps if self.picking && (self.app_list.is_none() || self.app_loading) => 33,
+                Page::Media if self.mstate.playing || !self.lyrics_data.synced.is_empty() => 16,
                 _ => 0,
             }
         } else {
@@ -1629,6 +1704,7 @@ impl App {
         if self.anim_ms == 0 {
             self.render();
         }
+        self.render_bar();
     }
 
     pub fn on_lbutton_up(&mut self) {
@@ -1647,7 +1723,11 @@ impl App {
                     let (_, dur) = self.mstate.progress(sys::filetime_now());
                     if dur > 0.0 {
                         let secs = f as f64 * dur;
-                        let _ = self.media.tx.send(Cmd::SeekSecs(secs));
+                        if self.is_remote_spotify() {
+                            let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::Seek((secs * 1000.0) as u32));
+                        } else {
+                            let _ = self.media.tx.send(Cmd::SeekSecs(secs));
+                        }
                         // optimistic local update so the bar doesn't jump back
                         self.mstate.pos_ticks = (secs * 1e7) as i64;
                         self.mstate.pos_stamp = sys::filetime_now();
@@ -1705,6 +1785,88 @@ impl App {
                 self.clip_scroll = self.clip_scroll.saturating_sub(1);
             }
             self.render();
+        } else if self.page == Page::Media && self.spotify_view == SpotifyView::Search {
+            let row_step = 32.0;
+            let n_items = match self.spotify_state.search_filter {
+                crate::spotify::SearchFilter::All => self.spotify_state.search_results.len() + self.spotify_state.search_albums.len() + self.spotify_state.search_artists.len() + self.spotify_state.search_playlists.len(),
+                crate::spotify::SearchFilter::Tracks => self.spotify_state.search_results.len(),
+                crate::spotify::SearchFilter::Albums => self.spotify_state.search_albums.len(),
+                crate::spotify::SearchFilter::Artists => self.spotify_state.search_artists.len(),
+                crate::spotify::SearchFilter::Playlists => self.spotify_state.search_playlists.len(),
+            };
+            let total_h = (n_items as f32 * row_step + 24.0).max(0.0);
+            let visible_h = 135.0;
+            let max_scroll = (total_h - visible_h).max(0.0);
+            if delta < 0 {
+                self.spotify_search_scroll = (self.spotify_search_scroll + row_step).min(max_scroll);
+            } else {
+                self.spotify_search_scroll = (self.spotify_search_scroll - row_step).max(0.0);
+            }
+            self.render();
+        } else if self.page == Page::Media && self.spotify_view == SpotifyView::Playlists {
+            let row_step = 36.0;
+            let n_items = self.spotify_state.playlists.len() + 1;
+            let total_h = (n_items as f32 * row_step - 4.0).max(0.0);
+            let visible_h = 145.0;
+            let max_scroll = (total_h - visible_h).max(0.0);
+            if delta < 0 {
+                self.spotify_playlists_scroll = (self.spotify_playlists_scroll + row_step).min(max_scroll);
+            } else {
+                self.spotify_playlists_scroll = (self.spotify_playlists_scroll - row_step).max(0.0);
+            }
+            self.render();
+        } else if self.page == Page::Media && self.spotify_view == SpotifyView::Queue {
+            let row_step = 36.0;
+            let n_items = self.spotify_state.queue.len();
+            let total_h = (n_items as f32 * row_step - 4.0).max(0.0);
+            let visible_h = 145.0;
+            let max_scroll = (total_h - visible_h).max(0.0);
+            if delta < 0 {
+                self.spotify_queue_scroll = (self.spotify_queue_scroll + row_step).min(max_scroll);
+            } else {
+                self.spotify_queue_scroll = (self.spotify_queue_scroll - row_step).max(0.0);
+            }
+            self.render();
+        } else if self.page == Page::Media && self.spotify_view == SpotifyView::Connect {
+            let row_step = 42.0;
+            let n_items = self.spotify_state.devices.len();
+            let total_h = (n_items as f32 * row_step - 4.0).max(0.0);
+            let visible_h = 145.0;
+            let max_scroll = (total_h - visible_h).max(0.0);
+            if delta < 0 {
+                self.spotify_devices_scroll = (self.spotify_devices_scroll + row_step).min(max_scroll);
+            } else {
+                self.spotify_devices_scroll = (self.spotify_devices_scroll - row_step).max(0.0);
+            }
+            self.render();
+        } else if self.page == Page::Media && self.spotify_view == SpotifyView::Detail {
+            let row_step = 34.0;
+            let n_items = match &self.spotify_state.detail_view {
+                Some(crate::spotify::DetailViewKind::Album { tracks, .. }) => tracks.len(),
+                Some(crate::spotify::DetailViewKind::Artist { top_tracks, albums, .. }) => top_tracks.len() + albums.len() + 1,
+                None => 0,
+            };
+            let total_h = (n_items as f32 * row_step + 40.0).max(0.0);
+            let visible_h = 145.0;
+            let max_scroll = (total_h - visible_h).max(0.0);
+            if delta < 0 {
+                self.spotify_detail_scroll = (self.spotify_detail_scroll + row_step).min(max_scroll);
+            } else {
+                self.spotify_detail_scroll = (self.spotify_detail_scroll - row_step).max(0.0);
+            }
+            self.render();
+        } else if self.page == Page::Media && self.spotify_view == SpotifyView::Current && !self.lyrics_data.synced.is_empty() {
+            let max_idx = self.lyrics_data.synced.len().saturating_sub(1) as f32;
+            let manual = self.lyrics_manual_scroll_until.map(|t| Instant::now() < t).unwrap_or(false);
+            let base = if manual { self.lyrics_target_scroll } else { self.lyrics_scroll.round() };
+            let step = 1.0;
+            if delta < 0 {
+                self.lyrics_target_scroll = (base + step).min(max_idx);
+            } else {
+                self.lyrics_target_scroll = (base - step).max(0.0);
+            }
+            self.lyrics_manual_scroll_until = Some(Instant::now() + std::time::Duration::from_millis(4000));
+            self.render();
         }
     }
 
@@ -1743,14 +1905,356 @@ impl App {
             Act::Tab(p) => self.select_page(p),
             Act::Prev => {
                 self.begin_skip(false);
-                let _ = self.media.tx.send(Cmd::Prev);
+                if self.is_remote_spotify() {
+                    let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::Prev);
+                } else {
+                    let _ = self.media.tx.send(Cmd::Prev);
+                }
             }
             Act::PlayPause => {
-                let _ = self.media.tx.send(Cmd::PlayPause);
+                if self.is_remote_spotify() {
+                    let target_play = !self.mstate.playing;
+                    self.mstate.playing = target_play;
+                    self.spotify_state.is_playing = target_play;
+                    if target_play {
+                        let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::Play);
+                    } else {
+                        let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::Pause);
+                    }
+                    self.render();
+                    self.render_bar();
+                } else {
+                    let _ = self.media.tx.send(Cmd::PlayPause);
+                }
+            }
+            Act::ToggleLyrics => {
+                self.lyrics_open = !self.lyrics_open;
+                self.sync_timers();
+                self.render();
+            }
+            Act::SeekLyric(idx) => {
+                if let Some(line) = self.lyrics_data.synced.get(idx) {
+                    let secs = line.time_s;
+                    if self.is_remote_spotify() {
+                        let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::Seek((secs * 1000.0) as u32));
+                    } else {
+                        let _ = self.media.tx.send(Cmd::SeekSecs(secs));
+                    }
+                    self.mstate.pos_ticks = (secs * 1e7) as i64;
+                    self.mstate.pos_stamp = sys::filetime_now();
+                    self.lyrics_manual_scroll_until = None;
+                    self.lyrics_target_scroll = idx as f32;
+                    self.render();
+                    self.render_bar();
+                }
+            }
+            Act::ResumeLyricsSync => {
+                self.lyrics_manual_scroll_until = None;
+                self.render();
+            }
+            Act::LyricsCopyDiag => {
+                let diag_text = if !self.lyrics_data.diag.is_empty() {
+                    self.lyrics_data.diag.clone()
+                } else {
+                    "No fetch diagnostic recorded yet.".to_string()
+                };
+                let report = format!(
+                    "=== NOCK LYRICS & SMTC DIAGNOSTIC ===\n\
+                     OS: Windows\n\
+                     SMTC App: '{}'\n\
+                     SMTC Title: '{}'\n\
+                     SMTC Artist: '{}'\n\
+                     SMTC Duration ticks: {}\n\
+                     Spotify Authenticated: {}\n\
+                     Spotify Track: '{}' - '{}'\n\
+                     --- LRCLIB / CURL TRACE ---\n\
+                     {}",
+                    self.mstate.app,
+                    self.mstate.title,
+                    self.mstate.artist,
+                    self.mstate.dur_ticks,
+                    self.spotify_state.authenticated,
+                    self.spotify_state.track_title,
+                    self.spotify_state.track_artist,
+                    diag_text
+                );
+                sys::set_clipboard_text(self.hwnd, &report);
+                self.buddy_say("Diagnóstico copiado", 3000);
+            }
+            Act::SpotifyTab(view) => {
+                self.spotify_view = view;
+                self.spotify_search_scroll = 0.0;
+                if let Ok(sp_st) = self.spotify.state.lock() {
+                    self.spotify_state = sp_st.clone();
+                }
+                if view == SpotifyView::Search {
+                    self.start_entry();
+                    self.entry_search = true;
+                    self.entering = Some(self.spotify_search_query.encode_utf16().collect());
+                } else if view == SpotifyView::Playlists {
+                    self.spotify_playlists_scroll = 0.0;
+                    if !self.spotify_state.playlists_fetched && !self.spotify_state.playlists_loading {
+                        self.spotify_state.playlists_loading = true;
+                        let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::FetchPlaylists);
+                    }
+                } else if view == SpotifyView::Queue {
+                    self.spotify_queue_scroll = 0.0;
+                    if !self.spotify_state.queue_fetched && !self.spotify_state.queue_loading {
+                        self.spotify_state.queue_loading = true;
+                        let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::FetchQueue);
+                    }
+                } else if view == SpotifyView::Connect {
+                    self.spotify_devices_scroll = 0.0;
+                    if !self.spotify_state.devices_fetched && !self.spotify_state.devices_loading {
+                        self.spotify_state.devices_loading = true;
+                        let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::FetchDevices);
+                    }
+                }
+                self.render();
+            }
+            Act::SpotifyPlayPlaylist(idx) => {
+                if idx == 0 {
+                    let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::PlayLikedSongs);
+                } else if let Some(pl) = self.spotify_state.playlists.get(idx - 1) {
+                    let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::PlayContext(pl.uri.clone()));
+                }
+                self.render();
+            }
+            Act::SpotifyRefreshPlaylists => {
+                self.spotify_state.playlists_loading = true;
+                let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::FetchPlaylists);
+                self.render();
+            }
+            Act::SpotifyPlayQueue(idx) => {
+                if let Some(track) = self.spotify_state.queue.get(idx) {
+                    let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::PlayTrack {
+                        uri: track.uri.clone(),
+                        context_uri: None,
+                    });
+                }
+                self.render();
+            }
+            Act::SpotifyRefreshQueue => {
+                self.spotify_state.queue_loading = true;
+                let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::FetchQueue);
+                self.render();
+            }
+            Act::SpotifyTransferDevice(idx) => {
+                if let Some(dev) = self.spotify_state.devices.get(idx) {
+                    let dev_id = dev.id.clone();
+                    let dev_name = dev.name.clone();
+                    let dev_type = dev.device_type.clone();
+                    for (i, d) in self.spotify_state.devices.iter_mut().enumerate() {
+                        d.is_active = i == idx;
+                    }
+                    self.spotify_state.is_remote = dev_type != "Computer";
+                    self.spotify_state.active_device_name = dev_name;
+                    self.spotify_state.active_device_type = dev_type;
+                    self.spotify_state.active_device_id = dev_id.clone();
+                    let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::TransferPlayback(dev_id));
+                }
+                self.render();
+                self.render_bar();
+            }
+            Act::SpotifyRefreshDevices => {
+                self.spotify_state.devices_loading = true;
+                let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::FetchDevices);
+                self.render();
+            }
+            Act::SpotifyPlay(idx) => {
+                let track_item = self.spotify_state.search_results.get(idx).cloned()
+                    .or_else(|| {
+                        self.spotify.state.lock().ok().and_then(|st| st.search_results.get(idx).cloned())
+                    });
+                if let Some(t) = track_item {
+                    self.spotify_state.liked = t.liked;
+                    self.spotify_state.track_id = Some(t.id.clone());
+                    let context_uri = if !t.album_uri.is_empty() { Some(t.album_uri) } else { None };
+                    let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::PlayTrack { uri: t.uri, context_uri });
+                }
+                self.render();
+            }
+            Act::SpotifySelectSearchFilter(filter) => {
+                self.spotify_state.search_filter = filter;
+                self.spotify_search_scroll = 0.0;
+                self.render();
+            }
+            Act::SpotifyOpenAlbum(idx) => {
+                let alb_id = match &self.spotify_state.detail_view {
+                    Some(crate::spotify::DetailViewKind::Artist { albums, .. }) if self.spotify_view == SpotifyView::Detail => {
+                        albums.get(idx).map(|a| a.id.clone())
+                    }
+                    _ => self.spotify_state.search_albums.get(idx).map(|a| a.id.clone()),
+                };
+                if let Some(id) = alb_id {
+                    self.spotify_prev_view = if self.spotify_view == SpotifyView::Detail {
+                        self.spotify_prev_view
+                    } else {
+                        self.spotify_view
+                    };
+                    self.spotify_view = SpotifyView::Detail;
+                    self.spotify_detail_scroll = 0.0;
+                    self.spotify_state.detail_loading = true;
+                    let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::FetchAlbum(id));
+                }
+                self.render();
+            }
+            Act::SpotifyOpenArtist(idx) => {
+                let art_id = self.spotify_state.search_artists.get(idx).map(|a| a.id.clone());
+                if let Some(id) = art_id {
+                    self.spotify_prev_view = self.spotify_view;
+                    self.spotify_view = SpotifyView::Detail;
+                    self.spotify_detail_scroll = 0.0;
+                    self.spotify_state.detail_loading = true;
+                    let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::FetchArtist(id));
+                }
+                self.render();
+            }
+            Act::SpotifyOpenCurrentAlbum => {
+                if let Some(ref aid) = self.spotify_state.current_album_id.clone() {
+                    self.spotify_prev_view = self.spotify_view;
+                    self.spotify_view = SpotifyView::Detail;
+                    self.spotify_detail_scroll = 0.0;
+                    self.spotify_state.detail_loading = true;
+                    let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::FetchAlbum(aid.clone()));
+                }
+                self.render();
+            }
+            Act::SpotifyOpenCurrentArtist => {
+                if let Some(ref aid) = self.spotify_state.current_artist_id.clone() {
+                    self.spotify_prev_view = self.spotify_view;
+                    self.spotify_view = SpotifyView::Detail;
+                    self.spotify_detail_scroll = 0.0;
+                    self.spotify_state.detail_loading = true;
+                    let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::FetchArtist(aid.clone()));
+                }
+                self.render();
+            }
+            Act::SpotifyDetailBack => {
+                self.spotify_view = self.spotify_prev_view;
+                self.render();
+            }
+            Act::SpotifyPlayDetail => {
+                let ctx_uri = match &self.spotify_state.detail_view {
+                    Some(crate::spotify::DetailViewKind::Album { uri, .. }) => Some(uri.clone()),
+                    Some(crate::spotify::DetailViewKind::Artist { uri, .. }) => Some(uri.clone()),
+                    None => None,
+                };
+                if let Some(uri) = ctx_uri {
+                    let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::PlayContext(uri));
+                }
+                self.render();
+            }
+            Act::SpotifyPlayDetailTrack(idx) => {
+                let track_item = match &self.spotify_state.detail_view {
+                    Some(crate::spotify::DetailViewKind::Album { tracks, uri, .. }) => {
+                        tracks.get(idx).map(|t| (t.clone(), Some(uri.clone())))
+                    }
+                    Some(crate::spotify::DetailViewKind::Artist { top_tracks, uri, .. }) => {
+                        top_tracks.get(idx).map(|t| (t.clone(), Some(uri.clone())))
+                    }
+                    None => None,
+                };
+                if let Some((t, ctx)) = track_item {
+                    self.spotify_state.liked = t.liked;
+                    self.spotify_state.track_id = Some(t.id.clone());
+                    let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::PlayTrack {
+                        uri: t.uri,
+                        context_uri: ctx,
+                    });
+                }
+                self.render();
+            }
+            Act::SpotifyQueue(idx) => {
+                let uri = self.spotify_state.search_results.get(idx).map(|t| t.uri.clone());
+                if let Some(u) = uri {
+                    let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::QueueTrack(u));
+                }
+            }
+            Act::SpotifyLikeTrack(idx) => {
+                if let Some(track) = self.spotify_state.search_results.get_mut(idx) {
+                    track.liked = !track.liked;
+                    let id = track.id.clone();
+                    let target_liked = track.liked;
+                    if self.spotify_state.track_id.as_deref() == Some(&id) {
+                        self.spotify_state.liked = target_liked;
+                    }
+                    if let Ok(mut st) = self.spotify.state.lock() {
+                        for t in st.search_results.iter_mut() {
+                            if t.id == id {
+                                t.liked = target_liked;
+                            }
+                        }
+                        if st.track_id.as_deref() == Some(&id) {
+                            st.liked = target_liked;
+                        }
+                    }
+                    let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::ToggleTrackLike {
+                        id,
+                        liked: target_liked,
+                    });
+                    self.render();
+                    self.render_bar();
+                }
+            }
+            Act::SpotifyStartAuth => {
+                let (auth_url, verifier) = crate::spotify::create_auth_url();
+                crate::sys::set_clipboard_text(self.hwnd, &auth_url);
+                let _ = std::fs::write(crate::store::data_dir().join("spotify_auth_url.txt"), &auth_url);
+                crate::sys::open(&auth_url, "");
+                let mut cmd = std::process::Command::new("rundll32.exe");
+                cmd.args(["url.dll,FileProtocolHandler", &auth_url]);
+                let _ = cmd.spawn();
+
+                self.spotify_state.auth_status = crate::spotify::SpotifyAuthStatus::Authorizing;
+                let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::StartAuthWithVerifier(verifier));
+                self.render();
+            }
+            Act::SpotifyCopyAuthUrl => {
+                let p = crate::store::data_dir().join("spotify_auth_url.txt");
+                if let Ok(url) = std::fs::read_to_string(p) {
+                    crate::sys::set_clipboard_text(self.hwnd, &url);
+                }
+                self.render();
+            }
+            Act::SpotifySearchClear => {
+                self.spotify_search_query.clear();
+                self.spotify_search_scroll = 0.0;
+                if let Some(buf) = self.entering.as_mut() {
+                    buf.clear();
+                }
+                let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::Search(String::new()));
+                self.render();
+            }
+            Act::SpotifyLike => {
+                self.spotify_state.liked = !self.spotify_state.liked;
+                if let Some(ref cur_id) = self.spotify_state.track_id {
+                    for t in self.spotify_state.search_results.iter_mut() {
+                        if &t.id == cur_id {
+                            t.liked = self.spotify_state.liked;
+                        }
+                    }
+                }
+                self.render();
+                self.render_bar();
+                let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::ToggleLike);
+            }
+            Act::SpotifyToggleShuffle => {
+                self.spotify_state.shuffle = !self.spotify_state.shuffle;
+                self.render();
+                self.render_bar();
+                let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::ToggleShuffle);
+            }
+            Act::SpotifyOpenApp => {
+                crate::sys::open("spotify:", "");
             }
             Act::Next => {
                 self.begin_skip(true);
-                let _ = self.media.tx.send(Cmd::Next);
+                if self.is_remote_spotify() {
+                    let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::Next);
+                } else {
+                    let _ = self.media.tx.send(Cmd::Next);
+                }
             }
             Act::Seek => {
                 if let Some(r) = self.rect_of(Act::Seek) {
@@ -1992,6 +2496,37 @@ impl App {
                 }
                 play_sfx(out.sfx);
             }
+            Page::Media => {
+                if self.spotify_view == SpotifyView::Current && !self.lyrics_data.synced.is_empty() {
+                    let manual = self.lyrics_manual_scroll_until.map(|t| Instant::now() < t).unwrap_or(false);
+                    if !manual {
+                        let mut pos = self.mstate.progress(sys::filetime_now()).0;
+                        if pos <= 0.0 && self.mstate.playing && self.mstate.pos_stamp > 0 {
+                            let elapsed = (sys::filetime_now() - self.mstate.pos_stamp) as f64 / 1e7;
+                            if elapsed > 0.0 {
+                                pos = elapsed;
+                            }
+                        }
+                        let mut target_idx = 0;
+                        let sync_pos = pos + 0.08;
+                        for (i, line) in self.lyrics_data.synced.iter().enumerate() {
+                            if line.time_s <= sync_pos {
+                                target_idx = i;
+                            } else {
+                                break;
+                            }
+                        }
+                        self.lyrics_target_scroll = target_idx as f32;
+                        let diff = (target_idx as f32 - self.lyrics_scroll).abs();
+                        let speed = if diff > 3.0 { 22.0 } else { 15.0 };
+                        let k = (dt * speed).min(1.0);
+                        self.lyrics_scroll += (target_idx as f32 - self.lyrics_scroll) * k;
+                    } else {
+                        let k = (dt * 12.0).min(1.0);
+                        self.lyrics_scroll += (self.lyrics_target_scroll - self.lyrics_scroll) * k;
+                    }
+                }
+            }
             Page::Stats => {
                 let (idle, total) = sys::cpu_times();
                 if self.stat_prev != (0, 0) {
@@ -2189,6 +2724,10 @@ impl App {
                 if self.page == Page::Apps {
                     self.app_filter = t;
                     self.app_scroll = 0;
+                } else if self.page == Page::Media && self.spotify_view == SpotifyView::Search {
+                    self.spotify_search_query = t.clone();
+                    self.spotify_search_scroll = 0.0;
+                    let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::Search(t));
                 } else {
                     self.clip_filter = t;
                     self.clip_scroll = 0;
@@ -2196,6 +2735,15 @@ impl App {
             }
             if self.page == Page::Apps {
                 self.ensure_picker_icons();
+            }
+        }
+        if matches!(d, Do::Commit) && self.page == Page::Media && self.spotify_view == SpotifyView::Search {
+            if let Ok(st) = self.spotify.state.lock() {
+                if let Some(first) = st.search_results.first() {
+                    let uri = first.uri.clone();
+                    let context_uri = if !first.album_uri.is_empty() { Some(first.album_uri.clone()) } else { None };
+                    let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::PlayTrack { uri, context_uri });
+                }
             }
         }
         match d {
@@ -2239,7 +2787,15 @@ impl App {
         self.skip.as_ref().filter(|s| s.t0.elapsed().as_secs_f32() <= 4.0)
     }
 
+    pub fn is_remote_spotify(&self) -> bool {
+        self.spotify_state.authenticated && self.spotify_state.is_remote && !self.media.state.lock().map(|s| s.has_track()).unwrap_or(false)
+    }
+
     pub fn on_media(&mut self) {
+        if let Ok(sp_st) = self.spotify.state.lock() {
+            self.spotify_state = sp_st.clone();
+        }
+
         let st = self.media.state.lock().unwrap().clone();
         if st.art_gen != self.art_gen {
             self.art_gen = st.art_gen;
@@ -2247,7 +2803,83 @@ impl App {
             self.load_art();
         }
         let started = st.playing && !self.mstate.playing;
+        let mut track_changed = st.title != self.mstate.title || st.artist != self.mstate.artist;
         self.mstate = st;
+
+        // Bridge Spotify Web API playback if local Windows SMTC has no track or if Spotify has timeline
+        if self.spotify_state.authenticated && !self.spotify_state.track_title.is_empty() {
+            if !self.mstate.has_track() {
+                self.mstate.has_session = true;
+                if self.mstate.title != self.spotify_state.track_title || self.mstate.artist != self.spotify_state.track_artist {
+                    track_changed = true;
+                }
+                self.mstate.title = self.spotify_state.track_title.clone();
+                self.mstate.artist = self.spotify_state.track_artist.clone();
+                self.mstate.album = self.spotify_state.album_name.clone();
+                self.mstate.app = "Spotify".to_string();
+                self.mstate.playing = self.spotify_state.is_playing;
+                self.mstate.dur_ticks = self.spotify_state.duration_s as i64 * 10_000_000;
+                self.mstate.pos_ticks = self.spotify_state.progress_s as i64 * 10_000_000;
+                self.mstate.pos_stamp = sys::filetime_now();
+                self.mstate.can_seek = true;
+                self.mstate.can_prev = true;
+                self.mstate.can_next = true;
+                if self.spotify_state.art_bytes.is_some() && self.art_bytes != self.spotify_state.art_bytes {
+                    self.art_gen += 1;
+                    self.art_bytes = self.spotify_state.art_bytes.clone();
+                    self.load_art();
+                }
+            } else if self.mstate.app.to_lowercase().contains("spotify") && self.mstate.dur_ticks == 0 && self.spotify_state.duration_s > 0 {
+                // Windows 10 SMTC reported track name, but no timeline. Bridge duration and position from Spotify API!
+                self.mstate.dur_ticks = self.spotify_state.duration_s as i64 * 10_000_000;
+                self.mstate.pos_ticks = self.spotify_state.progress_s as i64 * 10_000_000;
+                self.mstate.pos_stamp = sys::filetime_now();
+            }
+        }
+
+        if track_changed {
+            self.lyrics_scroll = 0.0;
+            self.lyrics_target_scroll = 0.0;
+            self.lyrics_manual_scroll_until = None;
+        }
+        if track_changed && self.mstate.app.to_lowercase().contains("spotify") && !self.spotify_state.is_remote {
+            self.spotify_state.liked = false;
+            self.spotify_state.track_id = None;
+            self.render();
+            self.render_bar();
+            let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::CheckTrack {
+                title: self.mstate.title.clone(),
+                artist: self.mstate.artist.clone(),
+            });
+            if self.spotify_view == SpotifyView::Queue || self.spotify_state.queue_fetched {
+                let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::FetchQueue);
+            }
+        }
+        if let Ok(sp_st) = self.spotify.state.lock() {
+            self.spotify_state = sp_st.clone();
+        }
+        let need_lyrics = !self.mstate.title.is_empty()
+            && (track_changed || (self.lyrics_data.title != self.mstate.title && !self.lyrics_data.loading));
+        if need_lyrics {
+            self.lyrics_data.title = self.mstate.title.clone();
+            self.lyrics_data.artist = self.mstate.artist.clone();
+            self.lyrics_data.loading = true;
+            self.lyrics_data.not_found = false;
+            self.lyrics_data.synced.clear();
+            self.lyrics_data.plain.clear();
+
+            let dur = self.mstate.dur_ticks as f64 / 1e7;
+            let _ = self.lyrics.tx.send(crate::lyrics::LyricsCmd::Fetch {
+                title: self.mstate.title.clone(),
+                artist: self.mstate.artist.clone(),
+                duration_s: dur,
+            });
+        }
+        if let Ok(ld) = self.lyrics.data.lock() {
+            if ld.title == self.mstate.title {
+                self.lyrics_data = ld.clone();
+            }
+        }
         if self.skip_done() {
             self.skip = None;
         }
@@ -2259,14 +2891,17 @@ impl App {
         if self.anim_ms == 0 {
             self.render();
         }
+        self.render_bar();
     }
 
     fn load_art(&mut self) {
         self.art = None;
+        self.art_blur = None;
         self.accent = DEFAULT_ACCENT;
         if let Some(bytes) = self.art_bytes.clone() {
-            if let Ok((bmp, col)) = self.gfx.decode_image(&bytes) {
+            if let Ok((bmp, blur_bmp, col)) = self.gfx.decode_image_with_blur(&bytes) {
                 self.art = Some(bmp);
+                self.art_blur = Some(blur_bmp);
                 self.accent = boost(col);
             }
         }
@@ -2446,6 +3081,7 @@ impl App {
         if self.anim_ms == 0 {
             self.render();
         }
+        self.render_bar();
     }
 
     /// The drag left without dropping: fold the panel again if the drag opened it.
@@ -2456,6 +3092,7 @@ impl App {
         } else if self.anim_ms == 0 {
             self.render();
         }
+        self.render_bar();
     }
 
     pub fn on_shelf_drop(&mut self, paths: Vec<String>) {
@@ -2669,7 +3306,7 @@ impl App {
         // foreground window), and never hide while a task is being typed.
         let fgw = unsafe { GetForegroundWindow() };
         let ours = fgw == self.hwnd || self.pop.as_ref().map(|p| p.hwnd) == Some(fgw);
-        self.smart_hit = self.overlaps_notch(fgw);
+        self.smart_hit = self.cfg.smart_hide && self.overlaps_notch(fgw);
         let kind = if self.tucked || ours || self.entering.is_some() {
             0
         } else if self.cfg.auto_hide || self.smart_hit {
@@ -2799,7 +3436,7 @@ fn clip_hint(t: &str) -> Option<Hint> {
         return hint("Colour copied", None, Some(c));
     }
     let b = t.as_bytes();
-    if t.len() > 3 && b[0].is_ascii_alphabetic() && &t[1..3] == ":\\" && !t.contains('\n') && !t.contains('"') {
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') && !t.contains('\n') && !t.contains('"') {
         return hint("Path copied", Some(AlertAct::Reveal(t.to_string())), None);
     }
     None
@@ -2910,6 +3547,10 @@ mod smart_tests {
         assert_eq!(msg("123"), None);
         assert_eq!(msg("123456789"), None);
         assert_eq!(msg("hello"), None);
+        assert_eq!(msg("Sábado"), None);
+        assert_eq!(msg("Cámara"), None);
+        assert_eq!(msg("Música"), None);
+        assert_eq!(msg("Página"), None);
     }
 }
 
@@ -3285,6 +3926,8 @@ mod preview {
                     BarAct::Brightness => "brightness",
                     BarAct::Battery => "battery",
                     BarAct::Clock => "clock",
+                    BarAct::SpotifyLike => "spotify_like",
+                    BarAct::SpotifyConnect => "spotify_connect",
                 };
                 format!("\"{n}\": [{:.1}, {:.1}]", r.cx(), r.cy())
             })
