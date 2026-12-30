@@ -518,10 +518,14 @@ impl App {
 
     fn bar_click(&mut self, act: BarAct, anchor: i32) {
         if act == BarAct::SpotifyLike {
-            self.spotify_state.liked = !self.spotify_state.liked;
+            let target_liked = !self.spotify_state.liked;
+            self.spotify_state.liked = target_liked;
+            if let Ok(mut st) = self.spotify.state.lock() {
+                st.liked = target_liked;
+            }
             self.render();
             self.render_bar();
-            let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::ToggleLike);
+            let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::ToggleLike(target_liked));
             return;
         }
         if act == BarAct::SpotifyConnect {

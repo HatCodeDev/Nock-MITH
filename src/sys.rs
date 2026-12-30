@@ -1727,7 +1727,7 @@ mod start_menu_tests {
 // ------------------------------------------------------------------ updates ----
 
 pub const WM_UPDATE: u32 = 0x8000 + 10; // WM_APP + 10
-const REPO: &str = "Akhilesh-Varute/Nock";
+const REPO: &str = "HatCodeDev/Nock-MITH";
 
 /// Newest release tag found by `check_update` (e.g. "v0.9.1").
 pub static LATEST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());

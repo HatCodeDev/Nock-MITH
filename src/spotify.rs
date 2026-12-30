@@ -5,19 +5,43 @@
 //! - Unified Library: /v1/me/library (PUT/DELETE) and /v1/me/library/contains (GET) with uris=spotify:track:{id}.
 //! - Error & Status: Handles 200, 204, 401 (token refresh), 429 (rate limits with backoff).
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
-pub const CLIENT_ID: &str = "268acd436266416688c4d159e13ce09a";
+pub const CLIENT_ID: &str = "03345957567d47d4b51f8b5fcabe0c79";
+
+/// Reads an optional `spotify_client_id = ...` from `%APPDATA%\Nock\config.ini`,
+/// falling back to the built-in `CLIENT_ID` so each user/developer can isolate quota if desired.
+pub fn active_client_id() -> String {
+    let cfg_path = crate::store::data_dir().join("config.ini");
+    if let Ok(text) = fs::read_to_string(cfg_path) {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') || trimmed.starts_with(';') {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("spotify_client_id") {
+                    let val = v.trim();
+                    if !val.is_empty() {
+                        return val.to_string();
+                    }
+                }
+            }
+        }
+    }
+    CLIENT_ID.to_string()
+}
 pub const REDIRECT_URI: &str = "http://127.0.0.1:8888/callback";
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -150,7 +174,7 @@ pub struct SpotifyState {
 
 #[allow(dead_code)]
 pub enum SpotifyCmd {
-    ToggleLike,
+    ToggleLike(bool),
     ToggleShuffle,
     StartAuth,
     StartAuthWithVerifier(String),
@@ -201,6 +225,11 @@ fn now_secs() -> u64 {
 fn load_tokens() -> Option<Tokens> {
     let s = fs::read_to_string(tokens_path()).ok()?;
     let lines: Vec<&str> = s.lines().collect();
+    let expected_cid = active_client_id();
+    let saved_cid = lines.get(3).map(|l| l.trim()).unwrap_or("");
+    if saved_cid != expected_cid {
+        return None;
+    }
     if lines.len() >= 3 && !lines[0].trim().is_empty() {
         Some(Tokens {
             access_token: lines[0].trim().to_string(),
@@ -213,11 +242,41 @@ fn load_tokens() -> Option<Tokens> {
 }
 
 fn save_tokens(t: &Tokens) {
-    let content = format!("{}\n{}\n{}\n", t.access_token, t.refresh_token, t.expires_at);
+    let content = format!(
+        "{}\n{}\n{}\n{}\n",
+        t.access_token,
+        t.refresh_token,
+        t.expires_at,
+        active_client_id()
+    );
     let _ = fs::write(tokens_path(), content);
 }
 
-// ------------------------------------------------------------- curl helper
+// ------------------------------------------------------------- curl helper + circuit breaker
+
+static RATE_LIMIT_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+fn is_rate_limited() -> bool {
+    let until = RATE_LIMIT_UNTIL.load(Ordering::Relaxed);
+    until > now_secs()
+}
+
+fn set_rate_limited(retry_after_s: u64) {
+    let wait = retry_after_s.clamp(2, 120);
+    RATE_LIMIT_UNTIL.store(now_secs() + wait, Ordering::Relaxed);
+}
+
+fn parse_retry_after(headers: &str) -> u64 {
+    for line in headers.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("retry-after:") {
+            if let Ok(secs) = rest.trim().parse::<u64>() {
+                return secs;
+            }
+        }
+    }
+    15
+}
 
 struct ApiResponse {
     status: u16,
@@ -225,9 +284,14 @@ struct ApiResponse {
 }
 
 fn run_curl_api(args: &[&str]) -> Option<ApiResponse> {
+    if is_rate_limited() {
+        let rem = RATE_LIMIT_UNTIL.load(Ordering::Relaxed).saturating_sub(now_secs());
+        log_like_diag(&format!("circuit_breaker active: {rem}s remaining"));
+        return None;
+    }
     let mut cmd = Command::new("curl.exe");
     cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.arg("-s").arg("-k").arg("-w").arg("\n%{http_code}");
+    cmd.arg("-s").arg("-i").arg("-k").arg("-w").arg("\n%{http_code}");
     for a in args {
         cmd.arg(a);
     }
@@ -235,9 +299,24 @@ fn run_curl_api(args: &[&str]) -> Option<ApiResponse> {
     if out.status.success() {
         let text = String::from_utf8_lossy(&out.stdout);
         if let Some(last_newline) = text.rfind('\n') {
-            let body = &text[..last_newline];
+            let raw = &text[..last_newline];
             let code_str = text[last_newline + 1..].trim();
             let status = code_str.parse::<u16>().unwrap_or(0);
+
+            let (headers, body) = if let Some(sep) = raw.find("\r\n\r\n") {
+                (&raw[..sep], &raw[sep + 4..])
+            } else if let Some(sep) = raw.find("\n\n") {
+                (&raw[..sep], &raw[sep + 2..])
+            } else {
+                ("", raw)
+            };
+
+            if status == 429 {
+                let ra = parse_retry_after(headers);
+                log_like_diag(&format!("HTTP 429 received! Retry-After={ra}s body='{}'", body.trim()));
+                set_rate_limited(ra);
+            }
+
             return Some(ApiResponse {
                 status,
                 body: body.to_string(),
@@ -463,7 +542,7 @@ fn force_refresh_token(tokens: &mut Option<Tokens>) -> Option<String> {
     }
     let body = format!(
         "grant_type=refresh_token&refresh_token={}&client_id={}",
-        t.refresh_token, CLIENT_ID
+        t.refresh_token, active_client_id()
     );
     if let Some(resp) = run_curl_api(&[
         "-X", "POST", "https://accounts.spotify.com/api/token",
@@ -517,33 +596,144 @@ fn check_permissions(tok: &str) -> bool {
     false
 }
 
+fn parse_bool_array(body: &str) -> Vec<bool> {
+    let trimmed = body.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    trimmed
+        .split(',')
+        .map(|val| val.trim().eq_ignore_ascii_case("true"))
+        .collect()
+}
+
+/// Check whether track IDs are saved in the user's library.
+/// Tries the unified `/v1/me/library/contains` endpoint first, then falls back to `/v1/me/tracks/contains`.
+fn check_tracks_liked(tok: &str, ids: &[&str]) -> Option<Vec<bool>> {
+    if ids.is_empty() {
+        return Some(Vec::new());
+    }
+    let auth_hdr = format!("Authorization: Bearer {}", tok);
+    let uris_param = ids.iter().map(|id| format!("spotify:track:{}", id)).collect::<Vec<_>>().join(",");
+    let lib_url = format!("https://api.spotify.com/v1/me/library/contains?uris={}", uris_param);
+    if let Some(resp) = run_curl_api(&[&lib_url, "-H", &auth_hdr]) {
+        if resp.status == 200 {
+            let parsed = parse_bool_array(&resp.body);
+            if !parsed.is_empty() {
+                return Some(parsed);
+            }
+        } else if resp.status == 429 {
+            return None;
+        }
+    }
+    let ids_param = ids.join(",");
+    let trk_url = format!("https://api.spotify.com/v1/me/tracks/contains?ids={}", ids_param);
+    if let Some(resp) = run_curl_api(&[&trk_url, "-H", &auth_hdr]) {
+        if resp.status == 200 {
+            let parsed = parse_bool_array(&resp.body);
+            if !parsed.is_empty() {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+fn log_like_diag(msg: &str) {
+    let p = crate::store::data_dir().join("like_diag.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        use std::io::Write;
+        let _ = writeln!(f, "[{}] {}", now_secs(), msg);
+    }
+}
+
+/// Save or remove a track in the user's library with 401 refresh and endpoint fallbacks.
+fn set_track_liked(tokens: &mut Option<Tokens>, tok: &mut String, track_id: &str, liked: bool) -> bool {
+    let method = if liked { "PUT" } else { "DELETE" };
+    let uri = format!("spotify:track:{}", track_id);
+    let lib_url = format!("https://api.spotify.com/v1/me/library?uris={}", uri);
+    let json_body = format!("{{\"uris\":[\"{}\"]}}", uri);
+    let trk_url = format!("https://api.spotify.com/v1/me/tracks?ids={}", track_id);
+
+    let mut run_with_refresh = |args: &[&str]| -> Option<ApiResponse> {
+        let auth_hdr = format!("Authorization: Bearer {}", tok);
+        let mut full_args = Vec::with_capacity(args.len() + 2);
+        full_args.extend_from_slice(args);
+        full_args.push("-H");
+        full_args.push(&auth_hdr);
+        let resp = run_curl_api(&full_args);
+        if resp.as_ref().map(|r| r.status == 401).unwrap_or(false) {
+            if let Some(new_tok) = force_refresh_token(tokens) {
+                *tok = new_tok;
+                let auth_hdr2 = format!("Authorization: Bearer {}", tok);
+                let mut retry_args = Vec::with_capacity(args.len() + 2);
+                retry_args.extend_from_slice(args);
+                retry_args.push("-H");
+                retry_args.push(&auth_hdr2);
+                return run_curl_api(&retry_args);
+            }
+        }
+        resp
+    };
+
+    // 1. Unified /v1/me/library?uris=... (with 429 backoff retry)
+    match run_with_refresh(&["-X", method, &lib_url, "-H", "Content-Length: 0"]) {
+        Some(r) if (200..=299).contains(&r.status) => {
+            log_like_diag(&format!("track={track_id} liked={liked} step1(/library?uris) -> HTTP {}", r.status));
+            return true;
+        }
+        Some(r) if r.status == 429 => {
+            log_like_diag(&format!("track={track_id} liked={liked} step1(/library?uris) -> HTTP 429, retrying after 1.5s"));
+            std::thread::sleep(Duration::from_millis(1500));
+            if let Some(r2) = run_with_refresh(&["-X", method, &lib_url, "-H", "Content-Length: 0"]) {
+                if (200..=299).contains(&r2.status) {
+                    log_like_diag(&format!("track={track_id} liked={liked} step1-retry -> HTTP {}", r2.status));
+                    return true;
+                }
+                log_like_diag(&format!("track={track_id} liked={liked} step1-retry -> HTTP {} body='{}'", r2.status, r2.body.trim()));
+            }
+            return false;
+        }
+        Some(r) if r.status == 403 => {
+            log_like_diag(&format!("track={track_id} liked={liked} step1(/library?uris) -> HTTP 403 body='{}'", r.body.trim()));
+            return false;
+        }
+        Some(r) => log_like_diag(&format!("track={track_id} liked={liked} step1(/library?uris) -> HTTP {} body='{}'", r.status, r.body.trim())),
+        None => log_like_diag(&format!("track={track_id} liked={liked} step1(/library?uris) -> None")),
+    }
+    // 2. Unified /v1/me/library with JSON body (only if step1 got 400/404/405)
+    match run_with_refresh(&["-X", method, "https://api.spotify.com/v1/me/library", "-H", "Content-Type: application/json", "-d", &json_body]) {
+        Some(r) if (200..=299).contains(&r.status) => {
+            log_like_diag(&format!("track={track_id} liked={liked} step2(/library json) -> HTTP {}", r.status));
+            return true;
+        }
+        Some(r) => log_like_diag(&format!("track={track_id} liked={liked} step2(/library json) -> HTTP {} body='{}'", r.status, r.body.trim())),
+        None => log_like_diag(&format!("track={track_id} liked={liked} step2(/library json) -> None")),
+    }
+    false
+}
+
 fn query_track_and_like(tok: &str, title_hint: &str, artist_hint: &str) -> (Option<String>, bool, bool) {
     let auth_hdr = format!("Authorization: Bearer {}", tok);
     let mut track_id = None;
+    let mut shuffle = false;
     let title_clean = title_hint.trim().to_lowercase();
 
-    // 1. Try currently-playing endpoint with retries if it's lagging behind SMTC
-    for delay in [0u64, 400, 800] {
-        if delay > 0 {
-            std::thread::sleep(Duration::from_millis(delay));
-        }
-        if let Some(resp) = run_curl_api(&["https://api.spotify.com/v1/me/player/currently-playing", "-H", &auth_hdr]) {
-            if resp.status == 200 {
-                if let Some((id, name)) = extract_currently_playing_track(&resp.body) {
-                    let name_clean = name.trim().to_lowercase();
-                    if title_clean.is_empty() || name_clean.contains(&title_clean) || title_clean.contains(&name_clean) {
-                        track_id = Some(id);
-                        break;
-                    }
+    // 1. Single call to /v1/me/player (returns both active track AND shuffle_state)
+    if let Some(resp) = run_curl_api(&["https://api.spotify.com/v1/me/player", "-H", &auth_hdr]) {
+        if resp.status == 200 {
+            shuffle = resp.body.contains("\"shuffle_state\": true") || resp.body.contains("\"shuffle_state\":true");
+            if let Some((id, name)) = extract_currently_playing_track(&resp.body) {
+                let name_clean = name.trim().to_lowercase();
+                if title_clean.is_empty() || name_clean.contains(&title_clean) || title_clean.contains(&name_clean) {
+                    track_id = Some(id);
                 }
-            } else if resp.status == 429 {
-                std::thread::sleep(Duration::from_millis(1000));
             }
         }
     }
 
-    // 2. Fallback: Search endpoint if currently-playing is paused (204) or mismatch
-    if track_id.is_none() && !title_clean.is_empty() {
+    // 2. Fallback: Search endpoint if player is paused (204) or SMTC track differs
+    if track_id.is_none() && !title_clean.is_empty() && !is_rate_limited() {
         let query = format!("{} {}", title_hint, artist_hint);
         let enc_query = query.replace(' ', "%20");
         let search_url = format!("https://api.spotify.com/v1/search?q={}&type=track&limit=5", enc_query);
@@ -554,27 +744,14 @@ fn query_track_and_like(tok: &str, title_hint: &str, artist_hint: &str) -> (Opti
         }
     }
 
-    // 3. Check if track is saved in user's library using the official unified endpoint
+    // 3. Check if track is saved in user's library
     let is_liked = if let Some(ref id) = track_id {
-        let check_url = format!("https://api.spotify.com/v1/me/library/contains?uris=spotify:track:{}", id);
-        if let Some(resp) = run_curl_api(&[&check_url, "-H", &auth_hdr]) {
-            if resp.status == 200 {
-                resp.body.to_lowercase().contains("true")
-            } else {
-                false
-            }
-        } else {
+        if is_rate_limited() {
             false
-        }
-    } else {
-        false
-    };
-
-    let shuffle = if let Some(resp) = run_curl_api(&["https://api.spotify.com/v1/me/player", "-H", &auth_hdr]) {
-        if resp.status == 200 {
-            resp.body.contains("\"shuffle_state\": true") || resp.body.contains("\"shuffle_state\":true")
         } else {
-            false
+            check_tracks_liked(tok, &[id.as_str()])
+                .and_then(|v| v.first().copied())
+                .unwrap_or(false)
         }
     } else {
         false
@@ -746,20 +923,19 @@ fn fetch_and_update_playback(tok: &str, state: &Arc<Mutex<SpotifyState>>) -> boo
     if resp.status == 200 {
         if let Some(ps) = parse_player_state(&resp.body) {
             let is_remote = ps.device_type.to_lowercase() != "computer" || !ps.device_name.is_empty();
-            let is_liked = {
-                let check_url = format!("https://api.spotify.com/v1/me/library/contains?uris=spotify:track:{}", ps.track_id);
-                if let Some(lk_resp) = run_curl_api(&[&check_url, "-H", &auth_hdr]) {
-                    lk_resp.status == 200 && lk_resp.body.to_lowercase().contains("true")
-                } else {
-                    false
-                }
+            let (prev_track_id, prev_liked, need_art_download, art_url) = if let Ok(st) = state.lock() {
+                let need = st.album_art_url != ps.album_art_url;
+                (st.track_id.clone(), st.liked, need, ps.album_art_url.clone())
+            } else {
+                (None, false, false, None)
             };
 
-            let (need_art_download, art_url) = if let Ok(st) = state.lock() {
-                let need = st.album_art_url != ps.album_art_url;
-                (need, ps.album_art_url.clone())
+            let is_liked = if prev_track_id.as_deref() == Some(ps.track_id.as_str()) {
+                prev_liked
             } else {
-                (false, None)
+                check_tracks_liked(&tok, &[ps.track_id.as_str()])
+                    .and_then(|v| v.first().copied())
+                    .unwrap_or(false)
             };
 
             let new_art = if need_art_download {
@@ -862,12 +1038,14 @@ fn run_worker(hwnd: isize, state: Arc<Mutex<SpotifyState>>, rx: Receiver<Spotify
     }
 
     let mut last_poll = Instant::now();
+    let mut track_cache: HashMap<(String, String), (String, bool)> = HashMap::new();
+    let mut pending_cmd: Option<SpotifyCmd> = None;
     loop {
         let poll_dur = if let Ok(st) = state.lock() {
             if st.is_remote && st.is_playing {
-                Duration::from_millis(2500)
+                Duration::from_millis(8000)
             } else if st.is_remote {
-                Duration::from_secs(5)
+                Duration::from_secs(15)
             } else {
                 Duration::from_secs(60)
             }
@@ -875,18 +1053,22 @@ fn run_worker(hwnd: isize, state: Arc<Mutex<SpotifyState>>, rx: Receiver<Spotify
             Duration::from_secs(60)
         };
 
-        let cmd = match rx.recv_timeout(poll_dur) {
-            Ok(c) => Some(c),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                let is_rem = state.lock().map(|s| s.authenticated && s.is_remote).unwrap_or(false);
-                if is_rem && last_poll.elapsed() >= Duration::from_millis(2000) {
-                    last_poll = Instant::now();
-                    Some(SpotifyCmd::FetchPlayback)
-                } else {
-                    None
+        let cmd = if let Some(c) = pending_cmd.take() {
+            Some(c)
+        } else {
+            match rx.recv_timeout(poll_dur) {
+                Ok(c) => Some(c),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let is_rem = state.lock().map(|s| s.authenticated && s.is_remote).unwrap_or(false);
+                    if is_rem && !is_rate_limited() && last_poll.elapsed() >= Duration::from_millis(7500) {
+                        last_poll = Instant::now();
+                        Some(SpotifyCmd::FetchPlayback)
+                    } else {
+                        None
+                    }
                 }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
 
         let Some(cmd) = cmd else { continue };
@@ -923,7 +1105,7 @@ fn run_worker(hwnd: isize, state: Arc<Mutex<SpotifyState>>, rx: Receiver<Spotify
                     aip.store(false, Ordering::SeqCst);
                 });
             }
-            SpotifyCmd::ToggleLike => {
+            SpotifyCmd::ToggleLike(target_liked) => {
                 let Some(mut tok) = ensure_token(&mut tokens) else {
                     if !auth_in_progress.load(Ordering::SeqCst) {
                         auth_in_progress.store(true, Ordering::SeqCst);
@@ -937,71 +1119,87 @@ fn run_worker(hwnd: isize, state: Arc<Mutex<SpotifyState>>, rx: Receiver<Spotify
                     continue;
                 };
 
-                let (mut track_id, current_liked, title, artist) = {
+                let (mut track_id, title, artist) = {
                     let mut st = state.lock().unwrap();
                     st.busy = true;
-                    (st.track_id.clone(), st.liked, st.track_title.clone(), st.track_artist.clone())
+                    (st.track_id.clone(), st.track_title.clone(), st.track_artist.clone())
                 };
 
                 // If track_id is unknown, resolve it accurately now
                 if track_id.is_none() {
-                    let (tid, lk, _) = query_track_and_like(&tok, &title, &artist);
+                    let (tid, _, _) = query_track_and_like(&tok, &title, &artist);
                     track_id = tid;
-                    if let Ok(mut st) = state.lock() {
-                        st.liked = lk;
-                    }
                 }
 
-                if let Some(ref id) = track_id {
-                    let (method, target_liked) = if current_liked {
-                        ("DELETE", false)
-                    } else {
-                        ("PUT", true)
-                    };
-
-                    let url = format!("https://api.spotify.com/v1/me/library?uris=spotify:track:{}", id);
-                    let auth_hdr = format!("Authorization: Bearer {}", tok);
-                    let mut resp = run_curl_api(&["-X", method, &url, "-H", &auth_hdr, "-H", "Content-Length: 0"]);
-
-                    // Handle 401 token expiry retry
-                    if resp.as_ref().map(|r| r.status == 401).unwrap_or(false) {
-                        if let Some(new_tok) = force_refresh_token(&mut tokens) {
-                            tok = new_tok;
-                            let auth_hdr2 = format!("Authorization: Bearer {}", tok);
-                            resp = run_curl_api(&["-X", method, &url, "-H", &auth_hdr2, "-H", "Content-Length: 0"]);
-                        }
-                    }
-
-                    if let Some(r) = resp {
-                        if r.status == 200 {
-                            if let Ok(mut st) = state.lock() {
-                                st.track_id = Some(id.clone());
-                                st.liked = target_liked;
-                                for t in st.search_results.iter_mut() {
-                                    if &t.id == id {
-                                        t.liked = target_liked;
-                                    }
-                                }
-                                st.busy = false;
-                            }
-                        } else {
-                            if let Ok(mut st) = state.lock() {
-                                st.busy = false;
-                            }
-                        }
-                    }
+                let ok = if let Some(ref id) = track_id {
+                    set_track_liked(&mut tokens, &mut tok, id, target_liked)
                 } else {
-                    if let Ok(mut st) = state.lock() {
-                        st.busy = false;
+                    log_like_diag(&format!("ToggleLike({target_liked}) -> track_id is None (title='{title}', artist='{artist}')"));
+                    false
+                };
+
+                let final_liked = if ok { target_liked } else { !target_liked };
+                if let Ok(mut st) = state.lock() {
+                    if let Some(ref id) = track_id {
+                        st.track_id = Some(id.clone());
+                        for t in st.search_results.iter_mut() {
+                            if &t.id == id {
+                                t.liked = final_liked;
+                            }
+                        }
+                        if ok {
+                            let key = (title.trim().to_lowercase(), artist.trim().to_lowercase());
+                            track_cache.insert(key, (id.clone(), final_liked));
+                        }
                     }
+                    st.liked = final_liked;
+                    st.busy = false;
                 }
                 notify_ui(hwnd);
             }
-            SpotifyCmd::CheckTrack { title, artist } => {
+            SpotifyCmd::CheckTrack { mut title, mut artist } => {
+                // Debounce rapid track skips (550ms): if user skips multiple songs quickly, only query the final one.
+                let deadline = Instant::now() + Duration::from_millis(550);
+                while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                    match rx.recv_timeout(rem) {
+                        Ok(SpotifyCmd::CheckTrack { title: nt, artist: na }) => {
+                            title = nt;
+                            artist = na;
+                        }
+                        Ok(other) => {
+                            pending_cmd = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                let key = (title.trim().to_lowercase(), artist.trim().to_lowercase());
+                if let Some((cached_id, cached_liked)) = track_cache.get(&key).cloned() {
+                    if let Ok(mut st) = state.lock() {
+                        st.authenticated = true;
+                        st.track_id = Some(cached_id.clone());
+                        st.track_title = title;
+                        st.track_artist = artist;
+                        st.liked = cached_liked;
+                    }
+                    notify_ui(hwnd);
+                    continue;
+                }
+
+                if is_rate_limited() {
+                    continue;
+                }
                 let Some(tok) = ensure_token(&mut tokens) else {
                     continue;
                 };
                 let (track_id, is_liked, shuffle) = query_track_and_like(&tok, &title, &artist);
+                if let Some(ref tid) = track_id {
+                    if track_cache.len() > 200 {
+                        track_cache.clear();
+                    }
+                    track_cache.insert(key, (tid.clone(), is_liked));
+                }
                 if let Ok(mut st) = state.lock() {
                     st.authenticated = true;
                     st.track_id = track_id.clone();
@@ -1052,7 +1250,19 @@ fn run_worker(hwnd: isize, state: Arc<Mutex<SpotifyState>>, rx: Receiver<Spotify
                     notify_ui(hwnd);
                 }
             }
-            SpotifyCmd::Search(query) => {
+            SpotifyCmd::Search(mut query) => {
+                // Debounce rapid keystrokes (450ms) so typing a query only fires 1 search request.
+                let deadline = Instant::now() + Duration::from_millis(450);
+                while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                    match rx.recv_timeout(rem) {
+                        Ok(SpotifyCmd::Search(nq)) => query = nq,
+                        Ok(other) => {
+                            pending_cmd = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
                 let trimmed = query.trim().to_string();
                 if trimmed.is_empty() {
                     if let Ok(mut st) = state.lock() {
@@ -1107,16 +1317,11 @@ fn run_worker(hwnd: isize, state: Arc<Mutex<SpotifyState>>, rx: Receiver<Spotify
                 };
 
                 if !results.is_empty() {
-                    let uris_param = results.iter().map(|t| t.uri.as_str()).collect::<Vec<_>>().join(",");
-                    let check_url = format!("https://api.spotify.com/v1/me/library/contains?uris={}", uris_param);
-                    let check_auth = format!("Authorization: Bearer {}", tok);
-                    if let Some(c_resp) = run_curl_api(&[&check_url, "-H", &check_auth]) {
-                        if c_resp.status == 200 {
-                            let trimmed = c_resp.body.trim().trim_start_matches('[').trim_end_matches(']');
-                            for (i, val) in trimmed.split(',').enumerate() {
-                                if i < results.len() {
-                                    results[i].liked = val.trim().eq_ignore_ascii_case("true");
-                                }
+                    let ids: Vec<&str> = results.iter().map(|t| t.id.as_str()).collect();
+                    if let Some(flags) = check_tracks_liked(&tok, &ids) {
+                        for (i, &val) in flags.iter().enumerate() {
+                            if i < results.len() {
+                                results[i].liked = val;
                             }
                         }
                     }
@@ -1223,25 +1428,16 @@ fn run_worker(hwnd: isize, state: Arc<Mutex<SpotifyState>>, rx: Receiver<Spotify
                 let Some(mut tok) = ensure_token(&mut tokens) else {
                     continue;
                 };
-                let method = if liked { "PUT" } else { "DELETE" };
-                let url = format!("https://api.spotify.com/v1/me/library?uris=spotify:track:{}", id);
-                let auth_hdr = format!("Authorization: Bearer {}", tok);
-                let mut resp = run_curl_api(&["-X", method, &url, "-H", &auth_hdr, "-H", "Content-Length: 0"]);
-                if resp.as_ref().map(|r| r.status == 401).unwrap_or(false) {
-                    if let Some(new_tok) = force_refresh_token(&mut tokens) {
-                        tok = new_tok;
-                        let auth_hdr2 = format!("Authorization: Bearer {}", tok);
-                        resp = run_curl_api(&["-X", method, &url, "-H", &auth_hdr2, "-H", "Content-Length: 0"]);
-                    }
-                }
+                let ok = set_track_liked(&mut tokens, &mut tok, &id, liked);
+                let final_liked = if ok { liked } else { !liked };
                 if let Ok(mut st) = state.lock() {
                     for t in st.search_results.iter_mut() {
                         if t.id == id {
-                            t.liked = liked;
+                            t.liked = final_liked;
                         }
                     }
                     if st.track_id.as_deref() == Some(&id) {
-                        st.liked = liked;
+                        st.liked = final_liked;
                     }
                 }
                 notify_ui(hwnd);
@@ -1952,7 +2148,7 @@ pub fn create_auth_url() -> (String, String) {
     let challenge = base64url(&sha256(verifier.as_bytes()));
     let auth_url = format!(
         "https://accounts.spotify.com/authorize?client_id={}&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A8888%2Fcallback&scope=user-library-read%20user-library-modify%20user-read-currently-playing%20user-read-playback-state%20user-modify-playback-state%20playlist-read-private%20playlist-read-collaborative&code_challenge_method=S256&code_challenge={}",
-        CLIENT_ID, challenge
+        active_client_id(), challenge
     );
     (auth_url, verifier)
 }
@@ -2026,7 +2222,7 @@ fn do_auth_flow_with_verifier(hwnd: isize, state: Arc<Mutex<SpotifyState>>, veri
 
             let body = format!(
                 "grant_type=authorization_code&client_id={}&code={}&redirect_uri={}&code_verifier={}",
-                CLIENT_ID, code, REDIRECT_URI, verifier
+                active_client_id(), code, REDIRECT_URI, verifier
             );
 
             if let Some(resp) = run_curl_api(&[

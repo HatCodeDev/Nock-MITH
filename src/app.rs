@@ -2227,17 +2227,28 @@ impl App {
                 self.render();
             }
             Act::SpotifyLike => {
-                self.spotify_state.liked = !self.spotify_state.liked;
+                let target_liked = !self.spotify_state.liked;
+                self.spotify_state.liked = target_liked;
                 if let Some(ref cur_id) = self.spotify_state.track_id {
                     for t in self.spotify_state.search_results.iter_mut() {
                         if &t.id == cur_id {
-                            t.liked = self.spotify_state.liked;
+                            t.liked = target_liked;
+                        }
+                    }
+                }
+                if let Ok(mut st) = self.spotify.state.lock() {
+                    st.liked = target_liked;
+                    if let Some(ref cur_id) = st.track_id.clone() {
+                        for t in st.search_results.iter_mut() {
+                            if &t.id == cur_id {
+                                t.liked = target_liked;
+                            }
                         }
                     }
                 }
                 self.render();
                 self.render_bar();
-                let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::ToggleLike);
+                let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::ToggleLike(target_liked));
             }
             Act::SpotifyToggleShuffle => {
                 self.spotify_state.shuffle = !self.spotify_state.shuffle;
@@ -2851,7 +2862,7 @@ impl App {
                 title: self.mstate.title.clone(),
                 artist: self.mstate.artist.clone(),
             });
-            if self.spotify_view == SpotifyView::Queue || self.spotify_state.queue_fetched {
+            if self.spotify_view == SpotifyView::Queue {
                 let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::FetchQueue);
             }
         }
@@ -3710,7 +3721,7 @@ mod preview {
             Todo { done: true, text: "Buy groceries".into() },
         ];
         a.clips = vec![
-            "https://github.com/Akhilesh-Varute/Nock".into(),
+            "https://github.com/HatCodeDev/Nock-MITH".into(),
             "Standup at 10:30, room 4".into(),
             "cargo build --release".into(),
             "hello@example.com".into(),
@@ -3876,7 +3887,7 @@ mod preview {
             Todo { done: true, text: "Buy groceries".into() },
         ];
         a.clips = vec![
-            "https://github.com/Akhilesh-Varute/Nock".into(),
+            "https://github.com/HatCodeDev/Nock-MITH".into(),
             "Standup at 10:30, room 4".into(),
             "cargo build --release".into(),
             "hello@example.com".into(),
