@@ -506,22 +506,68 @@ fn draw_expanded(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     hits.push(Hit { r: chev, act: Act::Collapse });
     g.icon('\u{E70E}', chev, &f.icon14, (if hot(a, Act::Collapse) { T1 } else { T3 }).fade(ca));
 
-    // the active-tab highlight slides from tab to tab; each label takes the accent
-    // colour in proportion to how much of the highlight is behind it
-    let rects = tab_rects();
-    let pill = Rect::new(a.tab_x, 8.0, a.tab_w, 28.0);
-    g.fill_rrect(pill, 14.0, a.accent.fade(0.20 * ca));
-    for (i, p) in PAGES.iter().enumerate() {
-        let r = rects[i];
-        let act = Act::Tab(*p);
-        hits.push(Hit { r, act });
-        let k = hot_k(a, act);
-        if a.page != *p {
-            g.fill_rrect(r, 14.0, Color::white(0.07 * k * ca));
+    if a.page == Page::Controls && (a.controls_display || a.controls_sound || a.controls_network || a.controls_power) {
+        let back_act = if a.controls_sound {
+            Act::SoundSub(false)
+        } else if a.controls_network {
+            Act::NetSub(false)
+        } else if a.controls_power {
+            Act::PowerSub(false)
+        } else {
+            Act::DisplaySub(false)
+        };
+        let back_r = Rect::new(44.0, 10.0, 84.0, 24.0);
+        hits.push(Hit { r: back_r, act: back_act });
+        g.fill_rrect(back_r, 12.0, Color::white(if hot(a, back_act) { 0.16 } else { 0.08 } * ca));
+        g.text("\u{2039} Controls", back_r, &f.tiny, T1.fade(ca), Align::Center);
+
+        let sub_title = if a.controls_sound {
+            let pct = (a.volume * 100.0).round() as u32;
+            format!("Sound  \u{00B7}  {}%", pct)
+        } else if a.controls_network {
+            let conn = sys::WIFI.lock().ok().and_then(|w| w.connected.clone());
+            match conn {
+                Some(s) => format!("Network  \u{00B7}  {}", s),
+                None if a.radios.wifi.unwrap_or(false) => "Network  \u{00B7}  Wi-Fi".to_string(),
+                None => "Network  \u{00B7}  Desconectado".to_string(),
+            }
+        } else if a.controls_power {
+            if let Some(b) = sys::battery_info() {
+                format!("Power & Battery  \u{00B7}  {}%", b.percent)
+            } else {
+                "Power & Battery  \u{00B7}  CA".to_string()
+            }
+        } else if a.disp_info.width > 0 {
+            format!("Display  \u{00B7}  {}x{}", a.disp_info.width, a.disp_info.height)
+        } else {
+            "Display".to_string()
+        };
+        g.text(&sub_title, Rect::new(138.0, 10.0, 280.0, 24.0), &f.small, T1.fade(ca), Align::Left);
+
+        let adv_idx = if a.controls_sound { 1 } else if a.controls_network { 2 } else if a.controls_power { 3 } else { 0 };
+        let adv_act = Act::OpenSettings(adv_idx);
+        let adv_r = Rect::new(EXP_W - 130.0, 10.0, 84.0, 24.0);
+        hits.push(Hit { r: adv_r, act: adv_act });
+        g.fill_rrect(adv_r, 12.0, Color::white(if hot(a, adv_act) { 0.14 } else { 0.06 } * ca));
+        g.text("\u{2699} Avanzado", adv_r, &f.tiny, T2.fade(ca), Align::Center);
+    } else {
+        // the active-tab highlight slides from tab to tab; each label takes the accent
+        // colour in proportion to how much of the highlight is behind it
+        let rects = tab_rects();
+        let pill = Rect::new(a.tab_x, 8.0, a.tab_w, 28.0);
+        g.fill_rrect(pill, 14.0, a.accent.fade(0.20 * ca));
+        for (i, p) in PAGES.iter().enumerate() {
+            let r = rects[i];
+            let act = Act::Tab(*p);
+            hits.push(Hit { r, act });
+            let k = hot_k(a, act);
+            if a.page != *p {
+                g.fill_rrect(r, 14.0, Color::white(0.07 * k * ca));
+            }
+            let covered = ((pill.x + pill.w).min(r.x + r.w) - pill.x.max(r.x)).max(0.0) / r.w;
+            let col = mix(mix(T3, T2, k), a.accent, covered);
+            g.text(TAB_LABELS[i], r, &f.small, col.fade(ca), Align::Center);
         }
-        let covered = ((pill.x + pill.w).min(r.x + r.w) - pill.x.max(r.x)).max(0.0) / r.w;
-        let col = mix(mix(T3, T2, k), a.accent, covered);
-        g.text(TAB_LABELS[i], r, &f.small, col.fade(ca), Align::Center);
     }
 
     // the page itself, moved below the tab row; its hit boxes move with it
@@ -605,6 +651,22 @@ fn tile(a: &App, ca: f32, hits: &mut Vec<Hit>, r: Rect, act: Act, glyph: char, t
 }
 
 fn page_controls(a: &App, ca: f32, hits: &mut Vec<Hit>) {
+    if a.controls_display {
+        page_controls_display(a, ca, hits);
+        return;
+    }
+    if a.controls_sound {
+        page_controls_sound(a, ca, hits);
+        return;
+    }
+    if a.controls_network {
+        page_controls_network(a, ca, hits);
+        return;
+    }
+    if a.controls_power {
+        page_controls_power(a, ca, hits);
+        return;
+    }
     // Wi-Fi, Bluetooth, sound and brightness live in the top bar and Windows' own
     // quick settings, so this page is shortcuts to the screenshot tool and the
     // Settings pages people actually go looking for.
@@ -612,11 +674,815 @@ fn page_controls(a: &App, ca: f32, hits: &mut Vec<Hit>) {
     let (x0, y0) = (24.0, 6.0);
     let at = |col: f32, row: f32| Rect::new(x0 + col * (w + gap), y0 + row * (h + 8.0), w, h);
     tile(a, ca, hits, at(0.0, 0.0), Act::Quick(2), '\u{E722}', "Screenshot", "Snip a region", false);
-    tile(a, ca, hits, at(1.0, 0.0), Act::OpenSettings(0), '\u{E7F4}', "Display", "Resolution, scale, night light", false);
-    tile(a, ca, hits, at(0.0, 1.0), Act::OpenSettings(1), '\u{E767}', "Sound", "Output, devices, volume mixer", false);
-    tile(a, ca, hits, at(1.0, 1.0), Act::OpenSettings(2), '\u{E774}', "Network", "Wi-Fi, Ethernet, VPN", false);
-    tile(a, ca, hits, at(0.0, 2.0), Act::OpenSettings(3), '\u{E83F}', "Power & battery", "Sleep, plan, battery saver", false);
+    tile(a, ca, hits, at(1.0, 0.0), Act::DisplaySub(true), '\u{E7F4}', "Display", "Brillo, luz nocturna, Hz, monitores", false);
+    tile(a, ca, hits, at(0.0, 1.0), Act::SoundSub(true), '\u{E767}', "Sound", "Perilla, salidas, mic, mixer de apps", false);
+    tile(a, ca, hits, at(1.0, 1.0), Act::NetSub(true), '\u{E774}', "Network", "Latencia, IP, redes Wi-Fi", false);
+    tile(a, ca, hits, at(0.0, 2.0), Act::PowerSub(true), '\u{E83F}', "Power & battery", "Bater\u{00ED}a, plan de energ\u{00ED}a, tiempos", false);
     tile(a, ca, hits, at(1.0, 2.0), Act::OpenSettings(4), '\u{E713}', "All settings", "Open Windows Settings", false);
+}
+
+fn page_controls_power(a: &App, ca: f32, hits: &mut Vec<Hit>) {
+    let g = &a.gfx;
+    let f = &g.fonts;
+    let batt = sys::battery_info();
+    let pct = batt.as_ref().map(|b| b.percent as u32).unwrap_or(100);
+    let charging = batt.as_ref().map(|b| b.charging).unwrap_or(false);
+    let plugged = batt.as_ref().map(|b| b.plugged).unwrap_or(true);
+
+    let tank_col = if charging || plugged {
+        Color(0.22, 0.74, 0.97, 1.0)
+    } else if pct <= 20 {
+        Color(0.98, 0.38, 0.45, 1.0)
+    } else if pct <= 45 {
+        Color(0.98, 0.72, 0.22, 1.0)
+    } else {
+        Color(0.20, 0.84, 0.60, 1.0)
+    };
+    let amber = Color(0.98, 0.74, 0.22, 1.0);
+
+    // Ambient energy glow
+    g.fill_radial_gradient(
+        (145.0, 110.0),
+        (210.0, 130.0),
+        tank_col.fade(0.18 * ca),
+        Color(0.0, 0.0, 0.0, 0.0),
+    );
+    g.fill_radial_gradient(
+        (450.0, 95.0),
+        (190.0, 120.0),
+        amber.fade(0.12 * ca),
+        Color(0.0, 0.0, 0.0, 0.0),
+    );
+
+    // Left Card: Vertical Liquid Battery Tank (Propuesta 2)
+    let left_r = Rect::new(24.0, 10.0, 266.0, 166.0);
+    g.fill_rrect(left_r, 12.0, Color::white(0.045 * ca));
+    g.stroke_rrect(left_r, 12.0, Color::white(0.10 * ca), 1.0);
+
+    // 0-100 scale ticks
+    for (idx, lbl) in [(0, "100-"), (1, "60-"), (2, "20-"), (3, "0-")] {
+        let ty = left_r.y + 22.0 + idx as f32 * 36.0;
+        g.text(lbl, Rect::new(left_r.x + 8.0, ty, 28.0, 14.0), &f.tiny, Color::white(0.32 * ca), Align::Right);
+    }
+
+    // Battery cap + vertical tank
+    let tank_x = left_r.x + 44.0;
+    let tank_y = left_r.y + 24.0;
+    let tank_w = 50.0;
+    let tank_h = 120.0;
+    g.fill_rrect(Rect::new(tank_x + 15.0, tank_y - 5.0, 20.0, 5.0), 2.5, Color::white(0.28 * ca));
+    let tank_r = Rect::new(tank_x, tank_y, tank_w, tank_h);
+    g.fill_rrect(tank_r, 10.0, Color(0.03, 0.04, 0.06, 0.85 * ca));
+    g.stroke_rrect(tank_r, 10.0, Color::white(0.22 * ca), 1.5);
+
+    let frac = (pct as f32 / 100.0).clamp(0.06, 1.0);
+    let fill_h = (tank_h - 6.0) * frac;
+    let fill_r = Rect::new(tank_x + 3.0, tank_y + tank_h - 3.0 - fill_h, tank_w - 6.0, fill_h);
+    g.fill_linear_gradient(
+        fill_r,
+        7.0,
+        (fill_r.cx(), fill_r.y),
+        (fill_r.cx(), fill_r.y + fill_r.h),
+        tank_col.fade(0.95 * ca),
+        tank_col.fade(0.55 * ca),
+    );
+
+    // Big dot-matrix percentage + status on the right of the tank
+    let info_x = tank_x + tank_w + 18.0;
+    g.text("BATTERY POWER", Rect::new(info_x, left_r.y + 22.0, 140.0, 14.0), &f.tiny, tank_col.fade(0.80 * ca), Align::Left);
+    let pct_str = format!("{}", pct);
+    let (dr, ds) = if pct_str.len() >= 3 { (1.35, 3.1) } else { (1.7, 4.0) };
+    g.draw_dot_digits(&pct_str, Rect::new(info_x, left_r.y + 44.0, 72.0, 40.0), dr, ds, Color::white(0.98 * ca));
+    g.text("%", Rect::new(info_x + 76.0, left_r.y + 58.0, 20.0, 20.0), &f.body, T2.fade(ca), Align::Left);
+
+    let state_lbl = if charging {
+        "\u{26A1} Cargando"
+    } else if plugged {
+        "\u{26A1} Conectado (CA)"
+    } else {
+        "En bater\u{00ED}a"
+    };
+    g.text(state_lbl, Rect::new(info_x, left_r.y + 98.0, 140.0, 16.0), &f.small, T1.fade(ca), Align::Left);
+    let time_lbl = match batt.and_then(|b| b.secs_left) {
+        Some(s) if s > 0 => {
+            let h = s / 3600;
+            let m = (s % 3600) / 60;
+            if h > 0 { format!("{}h {}m rest.", h, m) } else { format!("{}m rest.", m) }
+        }
+        _ if plugged => "Energ\u{00ED}a externa".to_string(),
+        _ => "Calculando...".to_string(),
+    };
+    g.text(&time_lbl, Rect::new(info_x, left_r.y + 118.0, 140.0, 14.0), &f.tiny, T2.fade(ca), Align::Left);
+
+    // Right Card: Energy Control Circular Modes + Pantalla/Suspender Selects (Propuesta 3)
+    let right_r = Rect::new(302.0, 10.0, 274.0, 166.0);
+    g.fill_rrect(right_r, 12.0, Color::white(0.045 * ca));
+    g.stroke_rrect(right_r, 12.0, Color::white(0.10 * ca), 1.0);
+    g.text("ENERGY CONTROL", Rect::new(right_r.x + 12.0, right_r.y + 12.0, 160.0, 14.0), &f.tiny, T3.fade(ca), Align::Left);
+
+    let plans: [(u8, char, &str); 3] = [
+        (0, '\u{E8BE}', "Ahorro"),
+        (1, '\u{E706}', "Normal"),
+        (2, '\u{E945}', "Max"),
+    ];
+    let circle_y = right_r.y + 56.0;
+    for (i, (pid, glyph, label)) in plans.iter().enumerate() {
+        let cx = right_r.x + 48.0 + i as f32 * 88.0;
+        let cr = Rect::new(cx - 24.0, circle_y - 24.0, 48.0, 62.0);
+        let act = Act::PowerSetPlan(*pid);
+        hits.push(Hit { r: cr, act });
+        let selected = a.power_plan == *pid;
+        let h_on = hot(a, act);
+
+        let circ_r = Rect::new(cx - 19.0, circle_y - 19.0, 38.0, 38.0);
+        g.fill_rrect(
+            circ_r,
+            19.0,
+            if selected { amber.fade(0.18 * ca) } else { Color::white((if h_on { 0.12 } else { 0.05 }) * ca) },
+        );
+        g.stroke_rrect(
+            circ_r,
+            19.0,
+            if selected { amber.fade(0.85 * ca) } else { Color::white(0.10 * ca) },
+            if selected { 1.6 } else { 1.0 },
+        );
+        g.icon(*glyph, circ_r, &f.icon18, if selected { amber.fade(ca) } else { T2.fade(ca) });
+        g.text(
+            label,
+            Rect::new(cx - 32.0, circle_y + 23.0, 64.0, 14.0),
+            &f.tiny,
+            if selected { amber.fade(ca) } else { T2.fade(ca) },
+            Align::Center,
+        );
+    }
+
+    // Bottom 2 select tiles: Pantalla & Suspender
+    let fmt_min = |m: u32| -> String {
+        if m == 0 { "Nunca \u{25BE}".to_string() } else { format!("{}m \u{25BE}", m) }
+    };
+    let scr_tile = Rect::new(right_r.x + 12.0, right_r.y + 106.0, 121.0, 48.0);
+    let slp_tile = Rect::new(right_r.x + 141.0, right_r.y + 106.0, 121.0, 48.0);
+    for (kind, tr, title, val) in [
+        (0u8, scr_tile, "Pantalla", fmt_min(a.power_screen_min)),
+        (1u8, slp_tile, "Suspender", fmt_min(a.power_sleep_min)),
+    ] {
+        let act = Act::PowerToggleDropdown(kind);
+        let open = a.power_dropdown == Some(kind);
+        hits.push(Hit { r: tr, act });
+        g.fill_rrect(tr, 8.0, Color::white((if open || hot(a, act) { 0.12 } else { 0.05 }) * ca));
+        g.stroke_rrect(tr, 8.0, if open { amber.fade(0.55 * ca) } else { Color::white(0.08 * ca) }, 1.0);
+        g.text(title, Rect::new(tr.x + 9.0, tr.y + 7.0, tr.w - 18.0, 14.0), &f.tiny, T3.fade(ca), Align::Left);
+        g.text(&val, Rect::new(tr.x + 9.0, tr.y + 23.0, tr.w - 18.0, 18.0), &f.small, T1.fade(ca), Align::Left);
+    }
+
+    // Dropdown overlay for Pantalla / Suspender timeouts
+    if let Some(kind) = a.power_dropdown {
+        let opts: [u32; 5] = [1, 5, 15, 30, 0];
+        let anchor = if kind == 0 { scr_tile } else { slp_tile };
+        let cur_val = if kind == 0 { a.power_screen_min } else { a.power_sleep_min };
+        let row_h = 24.0;
+        let menu_w = 121.0;
+        let menu_h = opts.len() as f32 * row_h + 8.0;
+        let menu_r = Rect::new(anchor.x, (anchor.y - menu_h - 4.0).max(4.0), menu_w, menu_h);
+        g.fill_rrect(menu_r, 10.0, Color(0.08, 0.09, 0.12, 0.97 * ca));
+        g.stroke_rrect(menu_r, 10.0, Color::white(0.16 * ca), 1.0);
+        for (i, &m) in opts.iter().enumerate() {
+            let rr = Rect::new(menu_r.x + 4.0, menu_r.y + 4.0 + i as f32 * row_h, menu_w - 8.0, row_h);
+            let act = if kind == 0 { Act::PowerSetScreenMin(m) } else { Act::PowerSetSleepMin(m) };
+            let selected = cur_val == m;
+            hits.push(Hit { r: rr, act });
+            if selected || hot(a, act) {
+                g.fill_rrect(rr, 6.0, Color::white((if selected { 0.14 } else { 0.08 }) * ca));
+            }
+            let lbl = if m == 0 { "Nunca".to_string() } else { format!("{} min", m) };
+            g.text(&lbl, Rect::new(rr.x + 8.0, rr.y, rr.w - 24.0, rr.h), &f.tiny, if selected { Color::white(ca) } else { T2.fade(ca) }, Align::Left);
+            if selected {
+                g.text("\u{25CF}", Rect::new(rr.x + rr.w - 18.0, rr.y, 12.0, rr.h), &f.tiny, amber.fade(ca), Align::Center);
+            }
+        }
+    }
+}
+
+fn page_controls_network(a: &App, ca: f32, hits: &mut Vec<Hit>) {
+    let g = &a.gfx;
+    let f = &g.fonts;
+    let em = Color(0.20, 0.84, 0.60, 1.0);
+    let sky = Color(0.22, 0.74, 0.97, 1.0);
+
+    // Ambient network glow
+    g.fill_radial_gradient(
+        (160.0, 95.0),
+        (220.0, 130.0),
+        sky.fade(0.16 * ca),
+        Color(0.0, 0.0, 0.0, 0.0),
+    );
+    g.fill_radial_gradient(
+        (450.0, 95.0),
+        (200.0, 120.0),
+        em.fade(0.13 * ca),
+        Color(0.0, 0.0, 0.0, 0.0),
+    );
+
+    // Left Card: Live Latency Monitor + 8-Bar Pulse + Wi-Fi Toggle & Copyable IP
+    let left_r = Rect::new(24.0, 10.0, 266.0, 166.0);
+    g.fill_rrect(left_r, 12.0, Color::white(0.045 * ca));
+    g.stroke_rrect(left_r, 12.0, Color::white(0.10 * ca), 1.0);
+
+    let (ping_ms, ping_hist) = sys::NET_PING
+        .lock()
+        .map(|p| (p.0, p.1.clone()))
+        .unwrap_or((None, Vec::new()));
+
+    g.text("Ping en vivo", Rect::new(left_r.x + 14.0, left_r.y + 12.0, 140.0, 18.0), &f.body, T1.fade(ca), Align::Left);
+    let ping_sub = match ping_ms {
+        Some(ms) if ms < 60 => "1.1.1.1 \u{00B7} Estable",
+        Some(_) => "1.1.1.1 \u{00B7} Lento",
+        None => "Sin respuesta",
+    };
+    g.text(ping_sub, Rect::new(left_r.x + 14.0, left_r.y + 31.0, 140.0, 14.0), &f.tiny, T2.fade(ca), Align::Left);
+
+    if let Some(ms) = ping_ms {
+        let ms_str = format!("{}", ms.min(999));
+        let (dr, ds) = if ms_str.len() >= 3 { (1.1, 2.5) } else { (1.35, 3.2) };
+        g.draw_dot_digits(&ms_str, Rect::new(left_r.x + left_r.w - 78.0, left_r.y + 12.0, 44.0, 28.0), dr, ds, sky.fade(ca));
+        g.text("ms", Rect::new(left_r.x + left_r.w - 34.0, left_r.y + 22.0, 22.0, 14.0), &f.tiny, T2.fade(ca), Align::Left);
+    } else {
+        g.text("-- ms", Rect::new(left_r.x + left_r.w - 64.0, left_r.y + 16.0, 50.0, 18.0), &f.small, T3.fade(ca), Align::Right);
+    }
+
+    // 8-bar latency pulse graph
+    let bar_x0 = left_r.x + 14.0;
+    let bar_y_bot = left_r.y + 98.0;
+    let bar_w = 24.0;
+    let bar_gap = 6.5;
+    for i in 0..8 {
+        let val = ping_hist.iter().rev().nth(7 - i).copied().unwrap_or(0);
+        let frac = if val == 0 {
+            0.18
+        } else {
+            (1.0 - (val as f32 / 180.0)).clamp(0.25, 1.0)
+        };
+        let bh = 38.0 * frac;
+        let br = Rect::new(bar_x0 + i as f32 * (bar_w + bar_gap), bar_y_bot - bh, bar_w, bh);
+        let col = if val == 0 {
+            Color::white(0.08 * ca)
+        } else if val < 50 {
+            em.fade(0.85 * ca)
+        } else if val < 110 {
+            sky.fade(0.85 * ca)
+        } else {
+            Color(0.98, 0.72, 0.24, 0.85 * ca)
+        };
+        g.fill_rrect(br, 3.0, col);
+    }
+
+    // Bottom 2 tiles: Wi-Fi ON/OFF + Copyable Local IP
+    let wifi_tile = Rect::new(left_r.x + 12.0, left_r.y + 114.0, 114.0, 40.0);
+    let wifi_on = a.radios.wifi.unwrap_or(false);
+    hits.push(Hit { r: wifi_tile, act: Act::NetToggleWifi });
+    let w_hot = hot(a, Act::NetToggleWifi);
+    g.fill_rrect(
+        wifi_tile,
+        8.0,
+        if wifi_on { em.fade((if w_hot { 0.22 } else { 0.14 }) * ca) } else { Color::white((if w_hot { 0.12 } else { 0.05 }) * ca) },
+    );
+    g.stroke_rrect(wifi_tile, 8.0, if wifi_on { em.fade(0.45 * ca) } else { Color::white(0.08 * ca) }, 1.0);
+    g.text("Wi-Fi", Rect::new(wifi_tile.x + 10.0, wifi_tile.y, 50.0, wifi_tile.h), &f.small, T1.fade(ca), Align::Left);
+    g.text(
+        if wifi_on { "ON" } else { "OFF" },
+        Rect::new(wifi_tile.x + wifi_tile.w - 42.0, wifi_tile.y, 32.0, wifi_tile.h),
+        &f.tiny,
+        if wifi_on { em.fade(ca) } else { T3.fade(ca) },
+        Align::Right,
+    );
+
+    let ip_tile = Rect::new(left_r.x + 134.0, left_r.y + 114.0, 120.0, 40.0);
+    hits.push(Hit { r: ip_tile, act: Act::NetCopyIp });
+    let ip_hot = hot(a, Act::NetCopyIp);
+    g.fill_rrect(ip_tile, 8.0, Color::white((if ip_hot { 0.12 } else { 0.05 }) * ca));
+    g.stroke_rrect(ip_tile, 8.0, Color::white(0.08 * ca), 1.0);
+    g.text("IP Local", Rect::new(ip_tile.x + 8.0, ip_tile.y + 4.0, ip_tile.w - 16.0, 14.0), &f.tiny, T3.fade(ca), Align::Left);
+    let ip_lbl = if a.net_ip.is_empty() { "..." } else { a.net_ip.as_str() };
+    g.text(ip_lbl, Rect::new(ip_tile.x + 8.0, ip_tile.y + 19.0, ip_tile.w - 16.0, 16.0), &f.tiny, T1.fade(ca), Align::Left);
+
+    // Right Card: Scrollable Wi-Fi Networks + Inline Password Entry
+    let right_r = Rect::new(302.0, 10.0, 274.0, 166.0);
+    g.fill_rrect(right_r, 12.0, Color::white(0.045 * ca));
+    g.stroke_rrect(right_r, 12.0, Color::white(0.10 * ca), 1.0);
+
+    if let Some((ref ssid, _)) = a.entry_wifi {
+        // Inline Wi-Fi password input
+        g.text("CONECTAR A RED", Rect::new(right_r.x + 12.0, right_r.y + 12.0, right_r.w - 24.0, 14.0), &f.tiny, T3.fade(ca), Align::Left);
+        g.text(ssid, Rect::new(right_r.x + 12.0, right_r.y + 28.0, right_r.w - 24.0, 18.0), &f.body, T1.fade(ca), Align::Left);
+
+        let box_r = Rect::new(right_r.x + 12.0, right_r.y + 58.0, right_r.w - 24.0, 34.0);
+        g.fill_rrect(box_r, 8.0, Color(0.05, 0.06, 0.08, 0.90 * ca));
+        g.stroke_rrect(box_r, 8.0, sky.fade(0.65 * ca), 1.0);
+        let typed_len = a.entering.as_ref().map(|b| String::from_utf16_lossy(b).chars().count()).unwrap_or(0);
+        let masked = if typed_len == 0 {
+            "Escrib\u{00ED} la contrase\u{00F1}a...".to_string()
+        } else {
+            "\u{2022}".repeat(typed_len)
+        };
+        g.text(
+            &masked,
+            Rect::new(box_r.x + 10.0, box_r.y, box_r.w - 20.0, box_r.h),
+            &f.small,
+            if typed_len == 0 { T3.fade(ca) } else { T1.fade(ca) },
+            Align::Left,
+        );
+
+        let ok_r = Rect::new(right_r.x + 12.0, right_r.y + 114.0, 120.0, 34.0);
+        let cancel_r = Rect::new(right_r.x + 142.0, right_r.y + 114.0, 120.0, 34.0);
+        hits.push(Hit { r: ok_r, act: Act::NetJoinCommit });
+        hits.push(Hit { r: cancel_r, act: Act::NetJoinCancel });
+        g.fill_rrect(ok_r, 8.0, em.fade((if hot(a, Act::NetJoinCommit) { 0.34 } else { 0.22 }) * ca));
+        g.stroke_rrect(ok_r, 8.0, em.fade(0.50 * ca), 1.0);
+        g.text("Conectar", ok_r, &f.small, Color::white(0.96 * ca), Align::Center);
+
+        g.fill_rrect(cancel_r, 8.0, Color::white((if hot(a, Act::NetJoinCancel) { 0.14 } else { 0.06 }) * ca));
+        g.text("Cancelar", cancel_r, &f.small, T2.fade(ca), Align::Center);
+    } else {
+        g.text("REDES DISPONIBLES", Rect::new(right_r.x + 12.0, right_r.y + 12.0, 150.0, 14.0), &f.tiny, T3.fade(ca), Align::Left);
+        let scan_r = Rect::new(right_r.x + right_r.w - 86.0, right_r.y + 8.0, 74.0, 22.0);
+        hits.push(Hit { r: scan_r, act: Act::NetScan });
+        g.fill_rrect(scan_r, 6.0, Color::white(if hot(a, Act::NetScan) { 0.14 } else { 0.06 } * ca));
+        g.text("\u{21BB} Escanear", scan_r, &f.tiny, sky.fade(ca), Align::Center);
+
+        let w_guard = sys::WIFI.lock().unwrap();
+        let nets = w_guard.nets.clone();
+        let connected = w_guard.connected.clone();
+        let busy = w_guard.busy.clone();
+        drop(w_guard);
+
+        let list_r = Rect::new(right_r.x + 8.0, right_r.y + 34.0, right_r.w - 16.0, 122.0);
+        if nets.is_empty() {
+            let msg = if a.radios.wifi.unwrap_or(false) { "Buscando redes..." } else { "Wi-Fi desactivado" };
+            g.text(msg, list_r, &f.tiny, T3.fade(ca), Align::Center);
+        } else {
+            let row_h = 28.0;
+            let row_gap = 2.0;
+            let step = row_h + row_gap;
+            let total_h = nets.len() as f32 * step;
+
+            g.with_clip(list_r, || {
+                for (i, net) in nets.iter().enumerate() {
+                    let ry = list_r.y + i as f32 * step - a.net_scroll;
+                    if ry + row_h < list_r.y || ry > list_r.y + list_r.h {
+                        continue;
+                    }
+                    let is_conn = connected.as_deref() == Some(&net.ssid);
+                    let rr = Rect::new(list_r.x + 2.0, ry, list_r.w - 10.0, row_h);
+                    let act = Act::NetPickWifi(i);
+                    let hit_top = ry.max(list_r.y);
+                    let hit_bot = (ry + row_h).min(list_r.y + list_r.h);
+                    if hit_bot > hit_top {
+                        hits.push(Hit { r: Rect::new(rr.x, hit_top, rr.w, hit_bot - hit_top), act });
+                    }
+                    let h_on = hot(a, act);
+                    g.fill_rrect(
+                        rr,
+                        7.0,
+                        Color::white((if is_conn { 0.14 } else if h_on { 0.09 } else { 0.03 }) * ca),
+                    );
+                    if is_conn {
+                        g.stroke_rrect(rr, 7.0, em.fade(0.35 * ca), 1.0);
+                    }
+
+                    let prefix = if is_conn {
+                        "\u{25CF} "
+                    } else if !net.saved && !net.auth.eq_ignore_ascii_case("open") {
+                        "\u{E72E} "
+                    } else {
+                        ""
+                    };
+                    let title = format!("{}{}", prefix, net.ssid);
+                    g.text(
+                        &title,
+                        Rect::new(rr.x + 8.0, rr.y, rr.w - 58.0, rr.h),
+                        &f.tiny,
+                        if is_conn { Color::white(0.98 * ca) } else { T2.fade(ca) },
+                        Align::Left,
+                    );
+                    let status = if busy.as_deref() == Some(&net.ssid) {
+                        "...".to_string()
+                    } else {
+                        format!("{}%", net.signal)
+                    };
+                    g.text(
+                        &status,
+                        Rect::new(rr.x + rr.w - 46.0, rr.y, 38.0, rr.h),
+                        &f.tiny,
+                        if is_conn { em.fade(ca) } else { T3.fade(ca) },
+                        Align::Right,
+                    );
+                }
+            });
+
+            if total_h > list_r.h {
+                let sb_x = list_r.x + list_r.w - 4.0;
+                g.fill_rrect(Rect::new(sb_x, list_r.y, 3.0, list_r.h), 1.5, Color::white(0.05 * ca));
+                let bar_h = ((list_r.h / total_h) * list_r.h).max(16.0);
+                let max_sc = total_h - list_r.h;
+                let frac = if max_sc > 0.0 { (a.net_scroll / max_sc).clamp(0.0, 1.0) } else { 0.0 };
+                let bar_y = list_r.y + frac * (list_r.h - bar_h);
+                g.fill_rrect(Rect::new(sb_x, bar_y, 3.0, bar_h), 1.5, Color::white(0.28 * ca));
+            }
+        }
+    }
+}
+
+fn page_controls_sound(a: &App, ca: f32, hits: &mut Vec<Hit>) {
+    let g = &a.gfx;
+    let f = &g.fonts;
+    let violet = Color(0.65, 0.55, 0.98, 1.0);
+    let em = Color(0.20, 0.84, 0.60, 1.0);
+
+    // Ambient studio glow
+    g.fill_radial_gradient(
+        (170.0, 90.0),
+        (230.0, 130.0),
+        violet.fade(0.18 * ca),
+        Color(0.0, 0.0, 0.0, 0.0),
+    );
+    g.fill_radial_gradient(
+        (470.0, 105.0),
+        (190.0, 120.0),
+        em.fade(0.12 * ca),
+        Color(0.0, 0.0, 0.0, 0.0),
+    );
+
+    // Left Hero Card: Rotary Knob + Vertical LED VU + -/+ + Mute + Output Select & Mic Switch
+    let hero_r = Rect::new(24.0, 10.0, 328.0, 166.0);
+    g.fill_rrect(hero_r, 12.0, Color::white(0.045 * ca));
+    g.stroke_rrect(hero_r, 12.0, Color::white(0.10 * ca), 1.0);
+
+    let vol_frac = if a.muted { 0.0 } else { a.volume.clamp(0.0, 1.0) };
+    let vol_pct = (a.volume * 100.0).round() as u32;
+    let knob_cx = hero_r.x + 50.0;
+    let knob_cy = hero_r.y + 52.0;
+    g.draw_rotary_knob(knob_cx, knob_cy, 29.0, vol_frac, if a.muted { T3.fade(ca) } else { violet.fade(ca) });
+
+    // Vertical 6-dot LED VU Meter next to the knob
+    let vu_x = hero_r.x + 92.0;
+    let peak = if a.muted { 0.0 } else { a.audio_peak };
+    for i in 0..6 {
+        let level_idx = 5 - i; // top is highest (5), bottom is lowest (0)
+        let thresh = (level_idx as f32 + 0.5) / 6.0;
+        let lit = peak >= thresh * 0.75;
+        let led_col = if !lit {
+            Color::white(0.12 * ca)
+        } else if level_idx == 5 {
+            Color(0.98, 0.38, 0.45, 0.95 * ca)
+        } else if level_idx == 4 {
+            Color(0.98, 0.74, 0.22, 0.95 * ca)
+        } else {
+            em.fade(0.95 * ca)
+        };
+        g.fill_rrect(Rect::new(vu_x, hero_r.y + 24.0 + i as f32 * 9.0, 5.0, 5.0), 2.5, led_col);
+    }
+
+    let info_x = hero_r.x + 112.0;
+    let vol_title = if a.muted {
+        "Volumen  \u{00B7}  Mute".to_string()
+    } else {
+        format!("Volumen  \u{00B7}  {}%", vol_pct)
+    };
+    g.text(&vol_title, Rect::new(info_x, hero_r.y + 18.0, 200.0, 18.0), &f.body, T1.fade(ca), Align::Left);
+    let dev_sub = a
+        .audio_devices
+        .iter()
+        .find(|d| d.is_default)
+        .map(|d| d.name.as_str())
+        .unwrap_or("Salida predeterminada");
+    g.text(dev_sub, Rect::new(info_x, hero_r.y + 38.0, 200.0, 15.0), &f.tiny, T2.fade(ca), Align::Left);
+
+    let minus_r = Rect::new(info_x, hero_r.y + 60.0, 40.0, 24.0);
+    let plus_r = Rect::new(info_x + 48.0, hero_r.y + 60.0, 40.0, 24.0);
+    for (r, act, lbl) in [
+        (minus_r, Act::SoundVolStep(-5), "-"),
+        (plus_r, Act::SoundVolStep(5), "+"),
+    ] {
+        hits.push(Hit { r, act });
+        let h_on = hot(a, act);
+        g.fill_rrect(r, 8.0, violet.fade((if h_on { 0.34 } else { 0.18 }) * ca));
+        g.stroke_rrect(r, 8.0, violet.fade(0.42 * ca), 1.0);
+        g.text(lbl, r, &f.body, Color::white(0.95 * ca), Align::Center);
+    }
+
+    let mute_r = Rect::new(info_x + 96.0, hero_r.y + 60.0, 44.0, 24.0);
+    hits.push(Hit { r: mute_r, act: Act::SoundToggleMute });
+    let m_hot = hot(a, Act::SoundToggleMute);
+    g.fill_rrect(
+        mute_r,
+        8.0,
+        if a.muted { Color(0.98, 0.38, 0.45, 0.25 * ca) } else { Color::white((if m_hot { 0.14 } else { 0.07 }) * ca) },
+    );
+    g.icon(if a.muted { '\u{E74F}' } else { '\u{E767}' }, mute_r, &f.icon14, if a.muted { Color(1.0, 0.55, 0.58, ca) } else { T1.fade(ca) });
+
+    // Bottom 2 tiles: Salida select + Micrófono switch
+    let out_tile = Rect::new(hero_r.x + 11.0, hero_r.y + 106.0, 150.0, 48.0);
+    hits.push(Hit { r: out_tile, act: Act::SoundToggleDeviceDropdown });
+    g.fill_rrect(out_tile, 8.0, Color::white((if a.sound_dropdown || hot(a, Act::SoundToggleDeviceDropdown) { 0.12 } else { 0.05 }) * ca));
+    g.stroke_rrect(out_tile, 8.0, if a.sound_dropdown { violet.fade(0.55 * ca) } else { Color::white(0.08 * ca) }, 1.0);
+    g.text("Salida", Rect::new(out_tile.x + 9.0, out_tile.y + 7.0, out_tile.w - 18.0, 14.0), &f.tiny, T3.fade(ca), Align::Left);
+    let out_label = format!("{} \u{25BE}", dev_sub);
+    g.text(&out_label, Rect::new(out_tile.x + 9.0, out_tile.y + 23.0, out_tile.w - 18.0, 18.0), &f.small, T1.fade(ca), Align::Left);
+
+    let mic_tile = Rect::new(hero_r.x + 168.0, hero_r.y + 106.0, 149.0, 48.0);
+    let mic_on = !a.mic_muted;
+    hits.push(Hit { r: mic_tile, act: Act::SoundToggleMic });
+    let mic_hot = hot(a, Act::SoundToggleMic);
+    g.fill_rrect(
+        mic_tile,
+        8.0,
+        if mic_on { em.fade((if mic_hot { 0.22 } else { 0.14 }) * ca) } else { Color::white((if mic_hot { 0.11 } else { 0.05 }) * ca) },
+    );
+    g.stroke_rrect(mic_tile, 8.0, if mic_on { em.fade(0.45 * ca) } else { Color::white(0.08 * ca) }, 1.0);
+    g.text("Micr\u{00F3}fono", Rect::new(mic_tile.x + 9.0, mic_tile.y + 7.0, mic_tile.w - 18.0, 14.0), &f.tiny, T3.fade(ca), Align::Left);
+    g.text(
+        if mic_on { "On" } else { "Muted" },
+        Rect::new(mic_tile.x + 9.0, mic_tile.y + 24.0, 60.0, 16.0),
+        &f.small,
+        if mic_on { em.fade(ca) } else { T2.fade(ca) },
+        Align::Left,
+    );
+    let sw_r = Rect::new(mic_tile.x + mic_tile.w - 39.0, mic_tile.y + 24.0, 30.0, 16.0);
+    g.fill_rrect(sw_r, 8.0, if mic_on { em.fade(0.90 * ca) } else { Color::white(0.16 * ca) });
+    let knob_x = if mic_on { sw_r.x + sw_r.w - 14.0 } else { sw_r.x + 2.0 };
+    g.fill_rrect(Rect::new(knob_x, sw_r.y + 2.0, 12.0, 12.0), 6.0, Color::white(0.96 * ca));
+
+    // Right Card: Apps sonando (Per-app DJ sliders + ON/MUTE pill)
+    let apps_r = Rect::new(364.0, 10.0, 212.0, 166.0);
+    g.fill_rrect(apps_r, 12.0, Color::white(0.045 * ca));
+    g.stroke_rrect(apps_r, 12.0, Color::white(0.10 * ca), 1.0);
+    g.text("APPS SONANDO", Rect::new(apps_r.x + 12.0, apps_r.y + 12.0, apps_r.w - 24.0, 14.0), &f.tiny, T3.fade(ca), Align::Left);
+
+    if a.audio_apps.is_empty() {
+        g.text("Sin apps reproduciendo", Rect::new(apps_r.x + 12.0, apps_r.y + 72.0, apps_r.w - 24.0, 18.0), &f.tiny, T3.fade(ca), Align::Center);
+    } else {
+        for (idx, app) in a.audio_apps.iter().take(3).enumerate() {
+            let row_y = apps_r.y + 34.0 + idx as f32 * 42.0;
+            g.text(&app.name, Rect::new(apps_r.x + 12.0, row_y, apps_r.w - 66.0, 16.0), &f.small, T1.fade(ca), Align::Left);
+
+            let pill_r = Rect::new(apps_r.x + apps_r.w - 48.0, row_y, 36.0, 16.0);
+            let m_act = Act::SoundAppMute(idx);
+            hits.push(Hit { r: pill_r, act: m_act });
+            g.fill_rrect(pill_r, 5.0, if app.muted { Color::white(0.10 * ca) } else { violet.fade(0.28 * ca) });
+            g.text(
+                if app.muted { "MUTE" } else { "ON" },
+                pill_r,
+                &f.tiny,
+                if app.muted { T3.fade(ca) } else { Color::white(0.95 * ca) },
+                Align::Center,
+            );
+
+            // DJ-style slider divided into 10 clickable segments (10%..100%)
+            let track_r = Rect::new(apps_r.x + 12.0, row_y + 22.0, apps_r.w - 24.0, 6.0);
+            g.fill_rrect(track_r, 3.0, Color::white(0.10 * ca));
+            let fill_frac = if app.muted { 0.0 } else { app.volume.clamp(0.0, 1.0) };
+            let fill_w = (track_r.w * fill_frac).max(0.0);
+            if fill_w > 1.0 {
+                g.fill_rrect(Rect::new(track_r.x, track_r.y, fill_w, track_r.h), 3.0, violet.fade(0.90 * ca));
+            }
+            let thumb_x = (track_r.x + fill_w - 5.0).clamp(track_r.x, track_r.x + track_r.w - 10.0);
+            g.fill_rrect(Rect::new(thumb_x, track_r.y - 2.0, 10.0, 10.0), 5.0, Color::white(if app.muted { 0.45 } else { 0.96 } * ca));
+
+            let seg_w = track_r.w / 10.0;
+            for s in 0..10 {
+                let pct = ((s + 1) * 10) as u8;
+                hits.push(Hit {
+                    r: Rect::new(track_r.x + s as f32 * seg_w, track_r.y - 6.0, seg_w, 18.0),
+                    act: Act::SoundAppVol(idx, pct),
+                });
+            }
+        }
+    }
+
+    // Output device dropdown overlay
+    if a.sound_dropdown && !a.audio_devices.is_empty() {
+        let count = a.audio_devices.len().min(5);
+        let row_h = 24.0;
+        let menu_w = 210.0;
+        let menu_h = count as f32 * row_h + 8.0;
+        let menu_r = Rect::new(out_tile.x, (out_tile.y - menu_h - 4.0).max(4.0), menu_w, menu_h);
+        g.fill_rrect(menu_r, 10.0, Color(0.08, 0.09, 0.12, 0.97 * ca));
+        g.stroke_rrect(menu_r, 10.0, Color::white(0.16 * ca), 1.0);
+        for (i, dev) in a.audio_devices.iter().take(count).enumerate() {
+            let rr = Rect::new(menu_r.x + 4.0, menu_r.y + 4.0 + i as f32 * row_h, menu_w - 8.0, row_h);
+            let act = Act::SoundSetDevice(i);
+            hits.push(Hit { r: rr, act });
+            if dev.is_default || hot(a, act) {
+                g.fill_rrect(rr, 6.0, Color::white((if dev.is_default { 0.14 } else { 0.08 }) * ca));
+            }
+            g.text(&dev.name, Rect::new(rr.x + 8.0, rr.y, rr.w - 24.0, rr.h), &f.tiny, if dev.is_default { Color::white(ca) } else { T2.fade(ca) }, Align::Left);
+            if dev.is_default {
+                g.text("\u{25CF}", Rect::new(rr.x + rr.w - 18.0, rr.y, 12.0, rr.h), &f.tiny, violet.fade(ca), Align::Center);
+            }
+        }
+    }
+}
+
+fn page_controls_display(a: &App, ca: f32, hits: &mut Vec<Hit>) {
+    let g = &a.gfx;
+    let f = &g.fonts;
+    let warm = Color(0.98, 0.54, 0.22, 1.0);
+
+    // Warm Nothing-style ambient radial glow behind the glass cards
+    g.fill_radial_gradient(
+        (170.0, 90.0),
+        (230.0, 130.0),
+        Color(0.92, 0.38, 0.10, 0.18 * ca),
+        Color(0.0, 0.0, 0.0, 0.0),
+    );
+    g.fill_radial_gradient(
+        (470.0, 105.0),
+        (190.0, 120.0),
+        Color(0.55, 0.30, 0.90, 0.10 * ca),
+        Color(0.0, 0.0, 0.0, 0.0),
+    );
+
+    // Left Hero Card (Brightness Ring + 3 Mini Glass Tiles)
+    let hero_r = Rect::new(24.0, 10.0, 328.0, 166.0);
+    g.fill_rrect(hero_r, 12.0, Color::white(0.045 * ca));
+    g.stroke_rrect(hero_r, 12.0, Color::white(0.10 * ca), 1.0);
+
+    let bri = a.brightness.unwrap_or(75);
+    let ring_cx = hero_r.x + 54.0;
+    let ring_cy = hero_r.y + 52.0;
+    g.draw_ring_arc(
+        ring_cx,
+        ring_cy,
+        30.0,
+        5.2,
+        bri as f32 / 100.0,
+        Color::white(0.09 * ca),
+        warm.fade(0.95 * ca),
+    );
+    let bri_str = format!("{}", bri);
+    let (dot_r, dot_step) = if bri_str.len() >= 3 { (1.15, 2.55) } else { (1.45, 3.45) };
+    g.draw_dot_digits(
+        &bri_str,
+        Rect::new(ring_cx - 24.0, ring_cy - 16.0, 48.0, 32.0),
+        dot_r,
+        dot_step,
+        Color::white(0.98 * ca),
+    );
+
+    let info_x = hero_r.x + 102.0;
+    g.text("Brillo & Contraste", Rect::new(info_x, hero_r.y + 18.0, 210.0, 18.0), &f.body, T1.fade(ca), Align::Left);
+    let bri_sub = if a.brightness.is_some() {
+        format!("Nivel actual \u{00B7} {}%", bri)
+    } else {
+        "Brillo por software / DDC".to_string()
+    };
+    g.text(&bri_sub, Rect::new(info_x, hero_r.y + 38.0, 210.0, 15.0), &f.tiny, T2.fade(ca), Align::Left);
+
+    let minus_r = Rect::new(info_x, hero_r.y + 60.0, 40.0, 24.0);
+    let plus_r = Rect::new(info_x + 48.0, hero_r.y + 60.0, 40.0, 24.0);
+    for (r, act, lbl) in [
+        (minus_r, Act::DisplayBrightnessStep(-5), "-"),
+        (plus_r, Act::DisplayBrightnessStep(5), "+"),
+    ] {
+        hits.push(Hit { r, act });
+        let h_on = hot(a, act);
+        g.fill_rrect(r, 8.0, warm.fade((if h_on { 0.34 } else { 0.18 }) * ca));
+        g.stroke_rrect(r, 8.0, warm.fade(0.42 * ca), 1.0);
+        g.text(lbl, r, &f.body, Color::white(0.95 * ca), Align::Center);
+    }
+
+    // 3 Mini Glass Tiles: Resolución (select), Refresco (select), Noche (switch)
+    let res_short = if a.disp_info.height > 0 {
+        format!("{}p \u{25BE}", a.disp_info.height)
+    } else {
+        "Auto \u{25BE}".to_string()
+    };
+    let hz_short = if a.disp_info.hz > 0 {
+        format!("{} Hz \u{25BE}", a.disp_info.hz)
+    } else {
+        "60 Hz \u{25BE}".to_string()
+    };
+
+    let tile_w = 97.0;
+    let tile_gap = 7.0;
+
+    // Tile 0: Resolución select
+    let res_tile = Rect::new(hero_r.x + 11.0, hero_r.y + 106.0, tile_w, 48.0);
+    let res_open = a.disp_dropdown == Some(0);
+    hits.push(Hit { r: res_tile, act: Act::DisplayToggleDropdown(0) });
+    g.fill_rrect(res_tile, 8.0, Color::white((if res_open || hot(a, Act::DisplayToggleDropdown(0)) { 0.12 } else { 0.05 }) * ca));
+    g.stroke_rrect(res_tile, 8.0, if res_open { warm.fade(0.55 * ca) } else { Color::white(0.08 * ca) }, 1.0);
+    g.text("Resoluci\u{00F3}n", Rect::new(res_tile.x + 9.0, res_tile.y + 7.0, res_tile.w - 18.0, 14.0), &f.tiny, T3.fade(ca), Align::Left);
+    g.text(&res_short, Rect::new(res_tile.x + 9.0, res_tile.y + 23.0, res_tile.w - 18.0, 18.0), &f.small, T1.fade(ca), Align::Left);
+
+    // Tile 1: Refresco select
+    let hz_tile = Rect::new(hero_r.x + 11.0 + tile_w + tile_gap, hero_r.y + 106.0, tile_w, 48.0);
+    let hz_open = a.disp_dropdown == Some(1);
+    hits.push(Hit { r: hz_tile, act: Act::DisplayToggleDropdown(1) });
+    g.fill_rrect(hz_tile, 8.0, Color::white((if hz_open || hot(a, Act::DisplayToggleDropdown(1)) { 0.12 } else { 0.05 }) * ca));
+    g.stroke_rrect(hz_tile, 8.0, if hz_open { warm.fade(0.55 * ca) } else { Color::white(0.08 * ca) }, 1.0);
+    g.text("Refresco", Rect::new(hz_tile.x + 9.0, hz_tile.y + 7.0, hz_tile.w - 18.0, 14.0), &f.tiny, T3.fade(ca), Align::Left);
+    g.text(&hz_short, Rect::new(hz_tile.x + 9.0, hz_tile.y + 23.0, hz_tile.w - 18.0, 18.0), &f.small, T1.fade(ca), Align::Left);
+
+    // Tile 2: Noche switch
+    let night_tile = Rect::new(hero_r.x + 11.0 + 2.0 * (tile_w + tile_gap), hero_r.y + 106.0, tile_w, 48.0);
+    let night_on = a.disp_warmth > 0;
+    hits.push(Hit { r: night_tile, act: Act::DisplayToggleNight });
+    let n_hot = hot(a, Act::DisplayToggleNight);
+    g.fill_rrect(
+        night_tile,
+        8.0,
+        if night_on { warm.fade((if n_hot { 0.22 } else { 0.14 }) * ca) } else { Color::white((if n_hot { 0.11 } else { 0.05 }) * ca) },
+    );
+    g.stroke_rrect(night_tile, 8.0, if night_on { warm.fade(0.45 * ca) } else { Color::white(0.08 * ca) }, 1.0);
+    g.text("Noche", Rect::new(night_tile.x + 9.0, night_tile.y + 7.0, night_tile.w - 18.0, 14.0), &f.tiny, T3.fade(ca), Align::Left);
+    g.text(
+        if night_on { "On" } else { "Off" },
+        Rect::new(night_tile.x + 9.0, night_tile.y + 24.0, 34.0, 16.0),
+        &f.small,
+        if night_on { warm.fade(ca) } else { T2.fade(ca) },
+        Align::Left,
+    );
+    // Pill toggle switch
+    let sw_r = Rect::new(night_tile.x + night_tile.w - 39.0, night_tile.y + 24.0, 30.0, 16.0);
+    g.fill_rrect(sw_r, 8.0, if night_on { warm.fade(0.90 * ca) } else { Color::white(0.16 * ca) });
+    let knob_x = if night_on { sw_r.x + sw_r.w - 14.0 } else { sw_r.x + 2.0 };
+    g.fill_rrect(Rect::new(knob_x, sw_r.y + 2.0, 12.0, 12.0), 6.0, Color::white(0.96 * ca));
+
+    // Right Card: Salida de video (Projection mode)
+    let proj_r = Rect::new(364.0, 10.0, 212.0, 166.0);
+    g.fill_rrect(proj_r, 12.0, Color::white(0.045 * ca));
+    g.stroke_rrect(proj_r, 12.0, Color::white(0.10 * ca), 1.0);
+    g.text("SALIDA DE VIDEO", Rect::new(proj_r.x + 12.0, proj_r.y + 12.0, proj_r.w - 24.0, 14.0), &f.tiny, T3.fade(ca), Align::Left);
+
+    let modes: [(u8, &str); 3] = [(0, "Solo PC"), (1, "Duplicar"), (2, "Extender")];
+    for (i, (m_id, label)) in modes.iter().enumerate() {
+        let mr = Rect::new(proj_r.x + 10.0, proj_r.y + 34.0 + i as f32 * 41.0, proj_r.w - 20.0, 35.0);
+        let act = Act::DisplayProj(*m_id);
+        hits.push(Hit { r: mr, act });
+        let selected = a.disp_proj == *m_id;
+        let h_on = hot(a, act);
+        g.fill_rrect(
+            mr,
+            8.0,
+            Color::white((if selected { 0.14 } else if h_on { 0.09 } else { 0.035 }) * ca),
+        );
+        if selected {
+            g.stroke_rrect(mr, 8.0, Color::white(0.18 * ca), 1.0);
+        }
+        g.text(
+            label,
+            Rect::new(mr.x + 12.0, mr.y, mr.w - 36.0, mr.h),
+            &f.small,
+            if selected { Color::white(0.98 * ca) } else { T2.fade(ca) },
+            Align::Left,
+        );
+        let dot_col = if selected { warm.fade(ca) } else { Color::white(0.18 * ca) };
+        g.text(
+            if selected { "\u{25CF}" } else { "\u{25CB}" },
+            Rect::new(mr.x + mr.w - 24.0, mr.y, 16.0, mr.h),
+            &f.tiny,
+            dot_col,
+            Align::Center,
+        );
+    }
+
+    // Floating select dropdown overlay (rendered last so it sits on top & captures clicks)
+    if let Some(kind) = a.disp_dropdown {
+        let (anchor, count) = if kind == 0 {
+            (res_tile, a.disp_info.resolutions.len().min(5))
+        } else {
+            (hz_tile, a.disp_info.hz_list.len().min(5))
+        };
+        if count > 0 {
+            let row_h = 24.0;
+            let menu_w = 132.0;
+            let menu_h = count as f32 * row_h + 8.0;
+            let menu_r = Rect::new(anchor.x, (anchor.y - menu_h - 4.0).max(4.0), menu_w, menu_h);
+            g.fill_rrect(menu_r, 10.0, Color(0.08, 0.09, 0.12, 0.97 * ca));
+            g.stroke_rrect(menu_r, 10.0, Color::white(0.16 * ca), 1.0);
+            for i in 0..count {
+                let rr = Rect::new(menu_r.x + 4.0, menu_r.y + 4.0 + i as f32 * row_h, menu_w - 8.0, row_h);
+                let (label, selected, act) = if kind == 0 {
+                    let (rw, rh) = a.disp_info.resolutions[i];
+                    let sel = rw == a.disp_info.width && rh == a.disp_info.height;
+                    (format!("{} \u{00D7} {}", rw, rh), sel, Act::DisplaySetRes(i))
+                } else {
+                    let hz = a.disp_info.hz_list[i];
+                    let sel = hz == a.disp_info.hz;
+                    (format!("{} Hz", hz), sel, Act::DisplaySetHz(i))
+                };
+                hits.push(Hit { r: rr, act });
+                if selected || hot(a, act) {
+                    g.fill_rrect(rr, 6.0, Color::white((if selected { 0.14 } else { 0.08 }) * ca));
+                }
+                g.text(&label, Rect::new(rr.x + 8.0, rr.y, rr.w - 24.0, rr.h), &f.tiny, if selected { Color::white(ca) } else { T2.fade(ca) }, Align::Left);
+                if selected {
+                    g.text("\u{25CF}", Rect::new(rr.x + rr.w - 18.0, rr.y, 12.0, rr.h), &f.tiny, warm.fade(ca), Align::Center);
+                }
+            }
+        }
+    }
 }
 
 // ----------------------------------------------------------------- power ----
@@ -1595,6 +2461,7 @@ fn draw_lyrics_view(a: &App, ca: f32, hits: &mut Vec<Hit>, m: &MediaState, art: 
         let det_title = match &a.spotify_state.detail_view {
             Some(crate::spotify::DetailViewKind::Album { name, .. }) => name.as_str(),
             Some(crate::spotify::DetailViewKind::Artist { name, .. }) => name.as_str(),
+            Some(crate::spotify::DetailViewKind::Playlist { name, .. }) => name.as_str(),
             None => "Detalle",
         };
         g.text(det_title, Rect::new(sx + 74.0, nav_y + 3.0, (tabs_x - sx - 80.0).max(40.0), 18.0), &f.small, T1.fade(ca), Align::Left);
@@ -1967,13 +2834,13 @@ fn draw_lyrics_view(a: &App, ca: f32, hits: &mut Vec<Hit>, m: &MediaState, art: 
                                 continue;
                             }
                             let row_r = Rect::new(sx + 4.0, ry, row_w, rh);
-                            let is_hot_row = hot(a, Act::SpotifyPlayPlaylist(idx));
+                            let is_hot_row = hot(a, Act::SpotifyOpenSearchPlaylist(idx));
                             g.fill_rrect(row_r, 6.0, Color::white(if is_hot_row { 0.09 } else { 0.03 } * ca));
 
                             let hit_top = ry.max(list_r.y);
                             let hit_bot = (ry + rh).min(list_r.y + list_r.h);
                             if hit_bot > hit_top {
-                                hits.push(Hit { r: Rect::new(row_r.x, hit_top, row_r.w, hit_bot - hit_top), act: Act::SpotifyPlayPlaylist(idx) });
+                                hits.push(Hit { r: Rect::new(row_r.x, hit_top, row_r.w, hit_bot - hit_top), act: Act::SpotifyOpenSearchPlaylist(idx) });
                             }
 
                             let icon_box = Rect::new(row_r.x + 5.0, row_r.y + 4.0, 23.0, 23.0);
@@ -1985,10 +2852,8 @@ fn draw_lyrics_view(a: &App, ca: f32, hits: &mut Vec<Hit>, m: &MediaState, art: 
                             let sub_pl = format!("{} \u{2022} {} temas", pl.owner, pl.track_count);
                             g.text(&sub_pl, Rect::new(row_r.x + 32.0, row_r.y + 16.0, info_w, 12.0), &f.tiny, T3.fade(ca), Align::Left);
 
-                            let play_btn = Rect::new(row_r.x + row_r.w - 26.0, row_r.y + 5.0, 22.0, 22.0);
-                            let hot_play = hot(a, Act::SpotifyPlayPlaylist(idx));
-                            g.fill_rrect(play_btn, 11.0, Color(0.11, 0.84, 0.38, if hot_play { 0.95 } else { 0.20 } * ca));
-                            g.icon('\u{E768}', Rect::new(play_btn.x + 5.0, play_btn.y + 5.0, 12.0, 12.0), &f.icon14, if hot_play { Color(0.0, 0.0, 0.0, 1.0) } else { Color(0.11, 0.84, 0.38, 1.0) }.fade(ca));
+                            let chev_btn = Rect::new(row_r.x + row_r.w - 26.0, row_r.y + 5.0, 22.0, 22.0);
+                            g.icon('\u{E76C}', chev_btn, &f.icon14, if is_hot_row { Color(0.11, 0.84, 0.38, 1.0) } else { T3 }.fade(ca));
                         }
                     }
                 });
@@ -2071,8 +2936,8 @@ fn draw_lyrics_view(a: &App, ca: f32, hits: &mut Vec<Hit>, m: &MediaState, art: 
                 let ry0 = list_y - a.spotify_playlists_scroll;
                 if ry0 + row_h >= list_r.y && ry0 <= list_r.y + list_r.h {
                     let r0 = Rect::new(sx + 2.0, ry0, row_w, row_h);
-                    let hot0 = hot(a, Act::SpotifyPlayPlaylist(0));
-                    hits.push(Hit { r: r0, act: Act::SpotifyPlayPlaylist(0) });
+                    let hot0 = hot(a, Act::SpotifyOpenPlaylist(0));
+                    hits.push(Hit { r: r0, act: Act::SpotifyOpenPlaylist(0) });
                     if hot0 {
                         g.fill_rrect(r0, 8.0, Color::white(0.07 * ca));
                     }
@@ -2087,12 +2952,9 @@ fn draw_lyrics_view(a: &App, ca: f32, hits: &mut Vec<Hit>, m: &MediaState, art: 
                     g.text("Canciones que te gustan", Rect::new(tx, r0.y + 2.0, tw, 17.0), &f.body, (if hot0 { Color(0.11, 0.84, 0.38, 1.0) } else { T1 }).fade(ca), Align::Left);
                     g.text("Tu colecci\u{00F3}n personal", Rect::new(tx, r0.y + 18.0, tw, 14.0), &f.tiny, T3.fade(ca), Align::Left);
 
-                    // Play icon button
+                    // Chevron icon
                     let pb = Rect::new(r0.x + row_w - 28.0, r0.y + 4.0, 26.0, 26.0);
-                    if hot0 {
-                        g.fill_rrect(pb, 13.0, Color(0.11, 0.84, 0.38, 0.25 * ca));
-                    }
-                    g.icon('\u{E768}', pb, &f.icon14, (if hot0 { Color(0.11, 0.84, 0.38, 1.0) } else { T3 }).fade(ca));
+                    g.icon('\u{E76C}', pb, &f.icon14, (if hot0 { Color(0.11, 0.84, 0.38, 1.0) } else { T3 }).fade(ca));
                 }
 
                 // Items 1..N: User Playlists
@@ -2104,8 +2966,8 @@ fn draw_lyrics_view(a: &App, ca: f32, hits: &mut Vec<Hit>, m: &MediaState, art: 
                     }
 
                     let rr = Rect::new(sx + 2.0, ry, row_w, row_h);
-                    let is_hot = hot(a, Act::SpotifyPlayPlaylist(item_idx));
-                    hits.push(Hit { r: rr, act: Act::SpotifyPlayPlaylist(item_idx) });
+                    let is_hot = hot(a, Act::SpotifyOpenPlaylist(item_idx));
+                    hits.push(Hit { r: rr, act: Act::SpotifyOpenPlaylist(item_idx) });
                     if is_hot {
                         g.fill_rrect(rr, 8.0, Color::white(0.06 * ca));
                     }
@@ -2121,12 +2983,9 @@ fn draw_lyrics_view(a: &App, ca: f32, hits: &mut Vec<Hit>, m: &MediaState, art: 
                     let meta = format!("{} temas \u{2022} {}", pl.track_count, pl.owner);
                     g.text(&meta, Rect::new(tx, rr.y + 18.0, tw, 14.0), &f.tiny, T3.fade(ca), Align::Left);
 
-                    // Play icon button
+                    // Chevron icon
                     let pb = Rect::new(rr.x + row_w - 28.0, rr.y + 4.0, 26.0, 26.0);
-                    if is_hot {
-                        g.fill_rrect(pb, 13.0, Color(0.11, 0.84, 0.38, 0.25 * ca));
-                    }
-                    g.icon('\u{E768}', pb, &f.icon14, (if is_hot { Color(0.11, 0.84, 0.38, 1.0) } else { T3 }).fade(ca));
+                    g.icon('\u{E76C}', pb, &f.icon14, (if is_hot { Color(0.11, 0.84, 0.38, 1.0) } else { T3 }).fade(ca));
                 }
             });
 
@@ -2596,6 +3455,95 @@ fn draw_lyrics_view(a: &App, ca: f32, hits: &mut Vec<Hit>, m: &MediaState, art: 
                         let bar_y = list_y + scroll_frac * (list_h - bar_h);
                         let thumb = Rect::new(sb_x, bar_y, 3.0, bar_h);
                         g.fill_rrect(thumb, 1.5, Color::white(0.25 * ca));
+                    }
+                }
+                crate::spotify::DetailViewKind::Playlist { name, owner, is_liked, tracks, .. } => {
+                    // Header Card
+                    let header_r = Rect::new(sx + 4.0, 36.0, sw - 8.0, 42.0);
+                    g.fill_rrect(header_r, 8.0, Color::white(0.04 * ca));
+
+                    let icon_r = Rect::new(header_r.x + 6.0, header_r.y + 6.0, 30.0, 30.0);
+                    g.fill_rrect(icon_r, 6.0, Color(0.11, 0.84, 0.38, 0.20 * ca));
+                    g.icon(if *is_liked { '\u{EB52}' } else { '\u{E8F1}' }, icon_r, &f.icon18, Color(0.11, 0.84, 0.38, 1.0).fade(ca));
+
+                    let title_w = header_r.w - 150.0;
+                    g.text(name, Rect::new(header_r.x + 42.0, header_r.y + 4.0, title_w, 16.0), &f.body, T1.fade(ca), Align::Left);
+                    let sub_str = if *is_liked {
+                        format!("{} \u{2022} {} canciones", owner, tracks.len())
+                    } else {
+                        format!("{} \u{2022} {} canciones", owner, tracks.len())
+                    };
+                    g.text(&sub_str, Rect::new(header_r.x + 42.0, header_r.y + 22.0, title_w, 14.0), &f.tiny, T3.fade(ca), Align::Left);
+
+                    // Green "Reproducir" button
+                    let play_all_r = Rect::new(header_r.x + header_r.w - 100.0, header_r.y + 8.0, 94.0, 26.0);
+                    hits.push(Hit { r: play_all_r, act: Act::SpotifyPlayDetail });
+                    let is_hot_play_all = hot(a, Act::SpotifyPlayDetail);
+                    g.fill_rrect(play_all_r, 13.0, Color(0.11, 0.84, 0.38, if is_hot_play_all { 0.95 } else { 0.85 } * ca));
+                    g.icon('\u{E768}', Rect::new(play_all_r.x + 8.0, play_all_r.y + 6.0, 14.0, 14.0), &f.icon14, Color(0.0, 0.0, 0.0, 1.0));
+                    g.text("Reproducir", Rect::new(play_all_r.x + 24.0, play_all_r.y + 5.0, 64.0, 16.0), &f.tiny, Color(0.0, 0.0, 0.0, 1.0), Align::Left);
+
+                    // Tracklist
+                    let list_y = 82.0;
+                    let list_h = 106.0;
+                    let list_r = Rect::new(sx + 4.0, list_y, sw - 8.0, list_h);
+
+                    if tracks.is_empty() {
+                        g.text("No se encontraron canciones en esta playlist", Rect::new(sx, 122.0, sw, 20.0), &f.small, T3.fade(ca), Align::Center);
+                    } else {
+                        let row_h = 30.0;
+                        let row_step = 33.0;
+                        let total_content_h = (tracks.len() as f32 * row_step - 3.0).max(0.0);
+                        let row_w = if total_content_h > list_h { sw - 14.0 } else { sw - 8.0 };
+
+                        g.with_clip(list_r, || {
+                            for (idx, track) in tracks.iter().enumerate() {
+                                let ry = list_y - a.spotify_detail_scroll + idx as f32 * row_step;
+                                if ry + row_h < list_r.y || ry > list_r.y + list_r.h {
+                                    continue;
+                                }
+                                let row_r = Rect::new(sx + 4.0, ry, row_w, row_h);
+                                let is_hot_row = hot(a, Act::SpotifyPlayDetailTrack(idx));
+                                let is_cur = a.spotify_state.track_id.as_deref() == Some(track.id.as_str());
+                                g.fill_rrect(row_r, 5.0, Color::white(if is_hot_row { 0.09 } else if is_cur { 0.06 } else { 0.02 } * ca));
+
+                                let hit_top = ry.max(list_r.y);
+                                let hit_bot = (ry + row_h).min(list_r.y + list_r.h);
+                                if hit_bot > hit_top {
+                                    hits.push(Hit { r: Rect::new(row_r.x, hit_top, row_r.w, hit_bot - hit_top), act: Act::SpotifyPlayDetailTrack(idx) });
+                                }
+
+                                // Track number or Play icon on hover
+                                if is_hot_row {
+                                    g.icon('\u{E768}', Rect::new(row_r.x + 6.0, row_r.y + 8.0, 14.0, 14.0), &f.icon14, Color(0.11, 0.84, 0.38, 1.0).fade(ca));
+                                } else {
+                                    let num_str = format!("{}", idx + 1);
+                                    g.text(&num_str, Rect::new(row_r.x + 4.0, row_r.y + 7.0, 20.0, 16.0), &f.tiny, (if is_cur { Color(0.11, 0.84, 0.38, 1.0) } else { T3 }).fade(ca), Align::Center);
+                                }
+
+                                // Track Title & Artist
+                                let info_w = row_r.w - 80.0;
+                                g.text(&track.name, Rect::new(row_r.x + 28.0, row_r.y + 2.0, info_w, 14.0), &f.small, (if is_cur { Color(0.11, 0.84, 0.38, 1.0) } else { T1 }).fade(ca), Align::Left);
+                                g.text(&track.artist, Rect::new(row_r.x + 28.0, row_r.y + 16.0, info_w, 12.0), &f.tiny, T3.fade(ca), Align::Left);
+
+                                // Duration
+                                let dur_str = fmt_time(track.duration_s as f64);
+                                g.text(&dur_str, Rect::new(row_r.x + row_r.w - 55.0, row_r.y + 7.0, 48.0, 16.0), &f.tiny, T3.fade(ca), Align::Right);
+                            }
+                        });
+
+                        // Scrollbar
+                        if total_content_h > list_h {
+                            let sb_x = sx + sw - 6.0;
+                            let sb_track = Rect::new(sb_x, list_y, 3.0, list_h);
+                            g.fill_rrect(sb_track, 1.5, Color::white(0.04 * ca));
+                            let bar_h = ((list_h / total_content_h) * list_h).max(18.0);
+                            let max_scroll = total_content_h - list_h;
+                            let scroll_frac = if max_scroll > 0.0 { (a.spotify_detail_scroll / max_scroll).clamp(0.0, 1.0) } else { 0.0 };
+                            let bar_y = list_y + scroll_frac * (list_h - bar_h);
+                            let thumb = Rect::new(sb_x, bar_y, 3.0, bar_h);
+                            g.fill_rrect(thumb, 1.5, Color::white(0.25 * ca));
+                        }
                     }
                 }
             }

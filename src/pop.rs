@@ -212,6 +212,10 @@ impl App {
         if self.pop_kind().is_some() {
             self.render_pop();
         }
+        if self.page == crate::app::Page::Controls && self.controls_network {
+            self.net_ip = sys::network_local_ip();
+            self.render();
+        }
     }
 
     pub fn pop_is_tip(&self) -> bool {
@@ -288,6 +292,10 @@ impl App {
         self.render_bar();
         if self.pop_kind().is_some() {
             self.render_pop();
+        }
+        if self.page == crate::app::Page::Controls && self.controls_network {
+            self.net_ip = sys::network_local_ip();
+            self.render();
         }
     }
 

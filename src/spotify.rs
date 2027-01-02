@@ -127,6 +127,14 @@ pub enum DetailViewKind {
         top_tracks: Vec<SearchTrack>,
         albums: Vec<SearchAlbum>,
     },
+    Playlist {
+        id: String,
+        name: String,
+        owner: String,
+        uri: String,
+        is_liked: bool,
+        tracks: Vec<SearchTrack>,
+    },
 }
 
 #[derive(Default, Clone, Debug)]
@@ -197,6 +205,8 @@ pub enum SpotifyCmd {
     Seek(u32),
     FetchAlbum(String),
     FetchArtist(String),
+    FetchPlaylist { id: String, name: String, owner: String, uri: String },
+    FetchLikedSongs,
 }
 
 pub struct SpotifyHandle {
@@ -2004,6 +2014,125 @@ fn run_worker(hwnd: isize, state: Arc<Mutex<SpotifyState>>, rx: Receiver<Spotify
                 }
                 notify_ui(hwnd);
             }
+            SpotifyCmd::FetchPlaylist { id, name, owner, uri } => {
+                let Some(mut tok) = ensure_token(&mut tokens) else {
+                    if let Ok(mut st) = state.lock() {
+                        st.detail_loading = false;
+                    }
+                    notify_ui(hwnd);
+                    continue;
+                };
+                if let Ok(mut st) = state.lock() {
+                    st.detail_loading = true;
+                }
+                notify_ui(hwnd);
+
+                let url = format!("https://api.spotify.com/v1/playlists/{}/tracks?limit=50", id);
+                let auth_hdr = format!("Authorization: Bearer {}", tok);
+                let mut resp = run_curl_api(&[&url, "-H", &auth_hdr]);
+                if resp.as_ref().map(|r| r.status == 401).unwrap_or(false) {
+                    if let Some(new_tok) = force_refresh_token(&mut tokens) {
+                        tok = new_tok;
+                        let auth_hdr2 = format!("Authorization: Bearer {}", tok);
+                        resp = run_curl_api(&[&url, "-H", &auth_hdr2]);
+                    }
+                }
+                if resp.as_ref().map(|r| r.status == 400 || r.status == 404).unwrap_or(false) {
+                    let alt_url = format!("https://api.spotify.com/v1/playlists/{}/items?limit=50", id);
+                    let auth_hdr2 = format!("Authorization: Bearer {}", tok);
+                    resp = run_curl_api(&[&alt_url, "-H", &auth_hdr2]);
+                }
+
+                let tracks = if let Some(r) = resp {
+                    if r.status == 200 {
+                        parse_tracks_with_limit(&r.body, 50)
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+
+                if let Ok(mut st) = state.lock() {
+                    st.detail_view = Some(DetailViewKind::Playlist {
+                        id,
+                        name,
+                        owner,
+                        uri,
+                        is_liked: false,
+                        tracks,
+                    });
+                    st.detail_loading = false;
+                }
+                notify_ui(hwnd);
+            }
+            SpotifyCmd::FetchLikedSongs => {
+                let Some(mut tok) = ensure_token(&mut tokens) else {
+                    if let Ok(mut st) = state.lock() {
+                        st.detail_loading = false;
+                    }
+                    notify_ui(hwnd);
+                    continue;
+                };
+                if let Ok(mut st) = state.lock() {
+                    st.detail_loading = true;
+                }
+                notify_ui(hwnd);
+
+                let auth_hdr = format!("Authorization: Bearer {}", tok);
+                let mut user_id = String::new();
+                if let Some(me_resp) = run_curl_api(&["https://api.spotify.com/v1/me", "-H", &auth_hdr]) {
+                    if me_resp.status == 200 {
+                        if let Some(pos) = me_resp.body.find("\"id\":\"") {
+                            let rest = &me_resp.body[pos + 6..];
+                            if let Some(end) = rest.find('"') {
+                                user_id = rest[..end].to_string();
+                            }
+                        }
+                    }
+                }
+                let ctx_uri = if !user_id.is_empty() {
+                    format!("spotify:user:{}:collection", user_id)
+                } else {
+                    String::new()
+                };
+
+                let url = "https://api.spotify.com/v1/me/tracks?limit=50";
+                let mut resp = run_curl_api(&[url, "-H", &auth_hdr]);
+                if resp.as_ref().map(|r| r.status == 401).unwrap_or(false) {
+                    if let Some(new_tok) = force_refresh_token(&mut tokens) {
+                        tok = new_tok;
+                        let auth_hdr2 = format!("Authorization: Bearer {}", tok);
+                        resp = run_curl_api(&[url, "-H", &auth_hdr2]);
+                    }
+                }
+
+                let mut tracks = if let Some(r) = resp {
+                    if r.status == 200 {
+                        parse_tracks_with_limit(&r.body, 50)
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                for t in &mut tracks {
+                    t.liked = true;
+                }
+
+                if let Ok(mut st) = state.lock() {
+                    st.detail_view = Some(DetailViewKind::Playlist {
+                        id: "liked".into(),
+                        name: "Canciones que te gustan".into(),
+                        owner: "Tu colecci\u{00F3}n personal".into(),
+                        uri: ctx_uri,
+                        is_liked: true,
+                        tracks,
+                    });
+                    st.detail_loading = false;
+                }
+                notify_ui(hwnd);
+            }
 
         }
     }
@@ -2011,6 +2140,10 @@ fn run_worker(hwnd: isize, state: Arc<Mutex<SpotifyState>>, rx: Receiver<Spotify
 
 
 pub fn parse_search_tracks(json_str: &str) -> Vec<SearchTrack> {
+    parse_tracks_with_limit(json_str, 10)
+}
+
+pub fn parse_tracks_with_limit(json_str: &str, limit: usize) -> Vec<SearchTrack> {
     let mut tracks = Vec::new();
     let pat = "\"uri\":\"spotify:track:";
     let mut from_pos = 0;
@@ -2078,7 +2211,7 @@ pub fn parse_search_tracks(json_str: &str) -> Vec<SearchTrack> {
         }
 
         from_pos = abs_pos + pat.len() + tid.len();
-        if tracks.len() >= 10 {
+        if tracks.len() >= limit {
             break;
         }
     }

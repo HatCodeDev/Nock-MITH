@@ -251,6 +251,155 @@ impl Gfx {
         }
     }
 
+    /// Draw a smooth circular progress ring (`frac` 0.0..=1.0) starting from 12 o'clock.
+    pub fn draw_ring_arc(&self, cx: f32, cy: f32, r: f32, stroke_w: f32, frac: f32, bg: Color, fg: Color) {
+        unsafe {
+            let ell = D2D1_ELLIPSE {
+                point: windows_numerics::Vector2 { X: cx, Y: cy },
+                radiusX: r,
+                radiusY: r,
+            };
+            self.brush.SetColor(&bg.d2d());
+            self.rt.DrawEllipse(&ell, &self.brush, stroke_w, None);
+
+            let f = frac.clamp(0.0, 1.0);
+            if f <= 0.005 {
+                return;
+            }
+            let style_props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                dashCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                miterLimit: 1.0,
+                dashStyle: D2D1_DASH_STYLE_SOLID,
+                dashOffset: 0.0,
+            };
+            let stroke_style = self.d2d.CreateStrokeStyle(&style_props, None).ok();
+            let steps = ((f * 64.0).ceil() as usize).max(2);
+            let start = -std::f32::consts::FRAC_PI_2;
+            let span = f * std::f32::consts::TAU;
+            self.brush.SetColor(&fg.d2d());
+            for s in 0..steps {
+                let a0 = start + span * (s as f32 / steps as f32);
+                let a1 = start + span * ((s + 1) as f32 / steps as f32);
+                let p0 = windows_numerics::Vector2 { X: cx + r * a0.cos(), Y: cy + r * a0.sin() };
+                let p1 = windows_numerics::Vector2 { X: cx + r * a1.cos(), Y: cy + r * a1.sin() };
+                self.rt.DrawLine(p0, p1, &self.brush, stroke_w, stroke_style.as_ref());
+            }
+        }
+    }
+
+    /// Draw a DJ/studio-style rotary knob with a 270-degree active arc, matte dial, and rotating tick.
+    pub fn draw_rotary_knob(&self, cx: f32, cy: f32, r: f32, frac: f32, accent: Color) {
+        unsafe {
+            let start_deg = 135.0f32;
+            let sweep_deg = 270.0f32;
+            let style_props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                dashCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                miterLimit: 1.0,
+                dashStyle: D2D1_DASH_STYLE_SOLID,
+                dashOffset: 0.0,
+            };
+            let stroke_style = self.d2d.CreateStrokeStyle(&style_props, None).ok();
+            let draw_arc = |f: f32, col: Color| {
+                let steps = 40usize;
+                let max_s = ((f.clamp(0.0, 1.0) * steps as f32).round() as usize).max(1);
+                self.brush.SetColor(&col.d2d());
+                for s in 0..max_s {
+                    let a0 = (start_deg + sweep_deg * (s as f32 / steps as f32)).to_radians();
+                    let a1 = (start_deg + sweep_deg * ((s + 1) as f32 / steps as f32)).to_radians();
+                    let p0 = windows_numerics::Vector2 { X: cx + r * a0.cos(), Y: cy + r * a0.sin() };
+                    let p1 = windows_numerics::Vector2 { X: cx + r * a1.cos(), Y: cy + r * a1.sin() };
+                    self.rt.DrawLine(p0, p1, &self.brush, 4.5, stroke_style.as_ref());
+                }
+            };
+            draw_arc(1.0, Color::white(0.09));
+            let f = frac.clamp(0.0, 1.0);
+            if f > 0.01 {
+                draw_arc(f, accent);
+            }
+
+            // Matte dial body + subtle rim
+            let dial_r = r * 0.72;
+            let dial = D2D1_ELLIPSE {
+                point: windows_numerics::Vector2 { X: cx, Y: cy },
+                radiusX: dial_r,
+                radiusY: dial_r,
+            };
+            self.brush.SetColor(&Color(0.085, 0.090, 0.115, 1.0).d2d());
+            self.rt.FillEllipse(&dial, &self.brush);
+            self.brush.SetColor(&Color::white(0.14).d2d());
+            self.rt.DrawEllipse(&dial, &self.brush, 1.0, None);
+
+            // Rotating indicator tick
+            let ang = (start_deg + sweep_deg * f).to_radians();
+            let p_in = windows_numerics::Vector2 {
+                X: cx + (dial_r * 0.36) * ang.cos(),
+                Y: cy + (dial_r * 0.36) * ang.sin(),
+            };
+            let p_out = windows_numerics::Vector2 {
+                X: cx + (dial_r * 0.80) * ang.cos(),
+                Y: cy + (dial_r * 0.80) * ang.sin(),
+            };
+            self.brush.SetColor(&accent.d2d());
+            self.rt.DrawLine(p_in, p_out, &self.brush, 2.2, stroke_style.as_ref());
+        }
+    }
+
+    /// Draw Nothing-style 5x7 dot-matrix digits centered in `r`.
+    pub fn draw_dot_digits(&self, text: &str, r: Rect, dot_r: f32, step: f32, col: Color) {
+        const GLYPHS: [(char, [u8; 7]); 11] = [
+            ('0', [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110]),
+            ('1', [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110]),
+            ('2', [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111]),
+            ('3', [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110]),
+            ('4', [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010]),
+            ('5', [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110]),
+            ('6', [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110]),
+            ('7', [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000]),
+            ('8', [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110]),
+            ('9', [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110]),
+            ('-', [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000]),
+        ];
+        let chars: Vec<char> = text.chars().collect();
+        if chars.is_empty() {
+            return;
+        }
+        let glyph_w = 4.0 * step;
+        let char_gap = step * 1.8;
+        let total_w = chars.len() as f32 * glyph_w + (chars.len().saturating_sub(1)) as f32 * char_gap;
+        let total_h = 6.0 * step;
+        let x0 = r.cx() - total_w * 0.5;
+        let y0 = r.cy() - total_h * 0.5;
+
+        unsafe {
+            self.brush.SetColor(&col.d2d());
+            for (ci, ch) in chars.iter().enumerate() {
+                let Some((_, rows)) = GLYPHS.iter().find(|(c, _)| c == ch) else { continue };
+                let cx0 = x0 + ci as f32 * (glyph_w + char_gap);
+                for (ry, bits) in rows.iter().enumerate() {
+                    for rx in 0..5 {
+                        if (bits >> (4 - rx)) & 1 == 1 {
+                            let ell = D2D1_ELLIPSE {
+                                point: windows_numerics::Vector2 {
+                                    X: cx0 + rx as f32 * step,
+                                    Y: y0 + ry as f32 * step,
+                                },
+                                radiusX: dot_r,
+                                radiusY: dot_r,
+                            };
+                            self.rt.FillEllipse(&ell, &self.brush);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn stroke_rrect(&self, r: Rect, rad: f32, c: Color, width: f32) {
         unsafe {
             self.brush.SetColor(&c.d2d());

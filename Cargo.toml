@@ -1,6 +1,6 @@
 [package]
 name = "nock"
-version = "0.13.1"
+version = "0.13.2"
 edition = "2021"
 description = "A tiny native notch and top bar for Windows, written in Rust"
 
@@ -53,6 +53,7 @@ windows = { version = "0.62.2", features = [
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell",
   "Win32_UI_Shell_Common",
+  "Win32_UI_Shell_PropertiesSystem",
   "Win32_UI_WindowsAndMessaging",
 ] }
 

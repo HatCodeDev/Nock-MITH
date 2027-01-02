@@ -102,6 +102,239 @@ pub fn set_mute(m: bool) {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AudioApp {
+    pub pid: u32,
+    pub name: String,
+    pub volume: f32,
+    pub muted: bool,
+}
+
+fn enumerator() -> Option<IMMDeviceEnumerator> {
+    unsafe {
+        ENUMERATOR.with(|e| {
+            if e.borrow().is_none() {
+                *e.borrow_mut() = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok();
+            }
+            e.borrow().clone()
+        })
+    }
+}
+
+/// List active audio output devices, default first.
+pub fn audio_output_devices() -> Vec<AudioDevice> {
+    use windows::Win32::System::Com::STGM_READ;
+    use windows::Win32::Foundation::PROPERTYKEY;
+    const PKEY_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+        pid: 14,
+    };
+
+    let mut out = Vec::new();
+    unsafe {
+        let Some(en) = enumerator() else { return out };
+        let def_id = en
+            .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            .ok()
+            .and_then(|d| {
+                let p = d.GetId().ok()?;
+                let s = p.to_string().unwrap_or_default();
+                windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+                Some(s)
+            })
+            .unwrap_or_default();
+
+        let Ok(coll) = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else { return out };
+        let count = coll.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(dev) = coll.Item(i) else { continue };
+            let id = dev
+                .GetId()
+                .ok()
+                .map(|p| {
+                    let s = p.to_string().unwrap_or_default();
+                    windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+                    s
+                })
+                .unwrap_or_default();
+            if id.is_empty() {
+                continue;
+            }
+            let name = dev
+                .OpenPropertyStore(STGM_READ)
+                .ok()
+                .and_then(|ps| ps.GetValue(&PKEY_FRIENDLY_NAME).ok())
+                .map(|pv| {
+                    let s = pv.to_string();
+                    s
+                })
+                .unwrap_or_else(|| format!("Dispositivo {}", i + 1));
+            out.push(AudioDevice {
+                is_default: id == def_id,
+                id,
+                name,
+            });
+        }
+        out.sort_by(|a, b| b.is_default.cmp(&a.is_default));
+    }
+    out
+}
+
+/// Switch the default Windows audio output device using `IPolicyConfig`.
+pub fn audio_set_default_device(id: &str) -> bool {
+    const CLSID_POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+    const IID_POLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+
+    #[repr(C)]
+    struct IPolicyConfigVtbl {
+        base: [usize; 3],       // IUnknown: QueryInterface, AddRef, Release
+        unused: [usize; 10],    // methods 3..12 before SetDefaultEndpoint
+        set_default_endpoint: unsafe extern "system" fn(*mut std::ffi::c_void, PCWSTR, u32) -> HRESULT,
+    }
+    #[repr(C)]
+    struct IPolicyConfigRaw {
+        vtbl: *const IPolicyConfigVtbl,
+    }
+
+    unsafe {
+        let Ok(unk): Result<IUnknown> = windows::Win32::System::Com::CoCreateInstance(
+            &CLSID_POLICY_CONFIG,
+            None,
+            CLSCTX_ALL,
+        ) else {
+            return false;
+        };
+        let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        if unk.query(&IID_POLICY_CONFIG, &mut ptr).is_err() || ptr.is_null() {
+            return false;
+        }
+        let raw = ptr as *mut IPolicyConfigRaw;
+        let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+        let f = (*(*raw).vtbl).set_default_endpoint;
+        let mut ok = true;
+        for role in [0u32, 1, 2] {
+            if f(raw as *mut _, PCWSTR(wide.as_ptr()), role).is_err() {
+                ok = false;
+            }
+        }
+        let rel = (*(*raw).vtbl).base[2];
+        let release_fn: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 = std::mem::transmute(rel);
+        release_fn(ptr);
+        drop_endpoint();
+        ok
+    }
+}
+
+fn process_friendly_name(pid: u32) -> Option<String> {
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        if !ok || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let stem = std::path::Path::new(&full)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&full);
+        let mut chars = stem.chars();
+        let cap = match chars.next() {
+            Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+            None => stem.to_string(),
+        };
+        Some(cap)
+    }
+}
+
+/// Enumerate active per-application audio sessions (up to 4 unique apps).
+pub fn audio_active_apps() -> Vec<AudioApp> {
+    let mut apps: Vec<AudioApp> = Vec::new();
+    unsafe {
+        let Some(en) = enumerator() else { return apps };
+        let Ok(dev) = en.GetDefaultAudioEndpoint(eRender, eMultimedia) else { return apps };
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { return apps };
+        let Ok(list) = mgr.GetSessionEnumerator() else { return apps };
+        let count = list.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(ctrl) = list.GetSession(i) else { continue };
+            let Ok(state) = ctrl.GetState() else { continue };
+            if state != AudioSessionStateActive {
+                continue;
+            }
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
+            if ctrl2.IsSystemSoundsSession() == S_OK {
+                continue;
+            }
+            let pid = ctrl2.GetProcessId().unwrap_or(0);
+            if pid == 0 || apps.iter().any(|a| a.pid == pid) {
+                continue;
+            }
+            let Ok(vol_if) = ctrl.cast::<ISimpleAudioVolume>() else { continue };
+            let volume = vol_if.GetMasterVolume().unwrap_or(1.0).clamp(0.0, 1.0);
+            let muted = vol_if.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            let name = process_friendly_name(pid).unwrap_or_else(|| format!("App {pid}"));
+            apps.push(AudioApp { pid, name, volume, muted });
+            if apps.len() >= 4 {
+                break;
+            }
+        }
+    }
+    apps
+}
+
+pub fn audio_set_app_volume(pid: u32, vol: f32) {
+    unsafe {
+        let Some(en) = enumerator() else { return };
+        let Ok(dev) = en.GetDefaultAudioEndpoint(eRender, eMultimedia) else { return };
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { return };
+        let Ok(list) = mgr.GetSessionEnumerator() else { return };
+        let count = list.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(ctrl) = list.GetSession(i) else { continue };
+            if let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() {
+                if ctrl2.GetProcessId().unwrap_or(0) == pid {
+                    if let Ok(v) = ctrl.cast::<ISimpleAudioVolume>() {
+                        let _ = v.SetMasterVolume(vol.clamp(0.0, 1.0), std::ptr::null());
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn audio_set_app_mute(pid: u32, muted: bool) {
+    unsafe {
+        let Some(en) = enumerator() else { return };
+        let Ok(dev) = en.GetDefaultAudioEndpoint(eRender, eMultimedia) else { return };
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { return };
+        let Ok(list) = mgr.GetSessionEnumerator() else { return };
+        let count = list.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(ctrl) = list.GetSession(i) else { continue };
+            if let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() {
+                if ctrl2.GetProcessId().unwrap_or(0) == pid {
+                    if let Ok(v) = ctrl.cast::<ISimpleAudioVolume>() {
+                        let _ = v.SetMute(muted, std::ptr::null());
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Default microphone: current mute state, or flip it. Returns the new state.
 pub fn mic_muted() -> bool {
     mic_endpoint().and_then(|ep| unsafe { ep.GetMute().ok() }).is_some_and(|m| m.as_bool())
@@ -721,11 +954,11 @@ fn wifi_scan_blocking() -> (Option<String>, Vec<WifiNet>) {
             break;
         }
     }
-    // saved profiles ("All User Profile     : Name")
+    // saved profiles ("All User Profile     : Name" or "Perfil de todos los usuarios : Name")
     let mut saved: Vec<String> = Vec::new();
     for line in netsh("wlan show profiles").lines() {
         let l = line.trim();
-        if l.contains("Profile") && l.contains(':') {
+        if (l.contains("Profile") || l.contains("Perfil")) && l.contains(':') {
             if let Some(v) = value_after_colon(l) {
                 if !v.is_empty() {
                     saved.push(v.to_string());
@@ -749,11 +982,12 @@ fn wifi_scan_blocking() -> (Option<String>, Vec<WifiNet>) {
                 ..Default::default()
             });
         } else if let Some(n) = cur.as_mut() {
-            if l.starts_with("Authentication") {
+            if l.starts_with("Authentication") || l.starts_with("Autenticaci") {
                 let a = value_after_colon(l).unwrap_or("");
-                n.auth = a.to_string();
-                n.secure = !a.eq_ignore_ascii_case("Open");
-            } else if l.starts_with("Signal") {
+                let normalized = if a.eq_ignore_ascii_case("Abierta") { "Open" } else { a };
+                n.auth = normalized.to_string();
+                n.secure = !normalized.eq_ignore_ascii_case("Open");
+            } else if l.starts_with("Signal") || (l.starts_with("Se") && l.contains("al") && l.contains(':')) {
                 let pct = value_after_colon(l)
                     .unwrap_or("")
                     .trim_end_matches('%')
@@ -774,7 +1008,7 @@ fn wifi_scan_blocking() -> (Option<String>, Vec<WifiNet>) {
         bc.cmp(&ac).then(b.signal.cmp(&a.signal))
     });
     nets.dedup_by(|a, b| a.ssid == b.ssid);
-    nets.truncate(6);
+    nets.truncate(24);
     (connected, nets)
 }
 
@@ -1821,6 +2055,219 @@ pub fn update_portable(tag: &str) {
 /// Open the releases page (for copies that were not installed by the installer).
 pub fn open_releases() {
     open(&format!("https://github.com/{REPO}/releases/latest"), "");
+}
+
+// ------------------------------------------------------------------ display
+
+#[derive(Clone, Debug, Default)]
+pub struct DisplayInfo {
+    pub width: u32,
+    pub height: u32,
+    pub hz: u32,
+    pub resolutions: Vec<(u32, u32)>,
+    pub hz_list: Vec<u32>,
+}
+
+/// Query current primary display resolution, refresh rate, and available modes.
+pub fn display_query() -> DisplayInfo {
+    let mut info = DisplayInfo::default();
+    unsafe {
+        let mut cur: DEVMODEW = std::mem::zeroed();
+        cur.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        if EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut cur).as_bool() {
+            info.width = cur.dmPelsWidth;
+            info.height = cur.dmPelsHeight;
+            info.hz = cur.dmDisplayFrequency;
+        }
+
+        let mut res_set: Vec<(u32, u32)> = Vec::new();
+        let mut hz_set: Vec<u32> = Vec::new();
+        let mut i = 0u32;
+        loop {
+            let mut dm: DEVMODEW = std::mem::zeroed();
+            dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            if !EnumDisplaySettingsW(None, ENUM_DISPLAY_SETTINGS_MODE(i), &mut dm).as_bool() {
+                break;
+            }
+            i += 1;
+            if dm.dmBitsPerPel == 32 && dm.dmPelsWidth >= 1024 && dm.dmPelsHeight >= 720 {
+                let pair = (dm.dmPelsWidth, dm.dmPelsHeight);
+                if !res_set.contains(&pair) {
+                    res_set.push(pair);
+                }
+                if pair == (info.width, info.height) && dm.dmDisplayFrequency >= 30 {
+                    if !hz_set.contains(&dm.dmDisplayFrequency) {
+                        hz_set.push(dm.dmDisplayFrequency);
+                    }
+                }
+            }
+        }
+        res_set.sort_by(|a, b| (b.0 * b.1).cmp(&(a.0 * a.1)));
+        res_set.truncate(5);
+        hz_set.sort_by(|a, b| b.cmp(a));
+        info.resolutions = res_set;
+        info.hz_list = hz_set;
+    }
+    info
+}
+
+/// Apply a display resolution and refresh rate on the primary display.
+pub fn display_set_mode(width: u32, height: u32, hz: u32) -> bool {
+    unsafe {
+        let mut dm: DEVMODEW = std::mem::zeroed();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        if !EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut dm).as_bool() {
+            return false;
+        }
+        dm.dmPelsWidth = width;
+        dm.dmPelsHeight = height;
+        if hz >= 30 {
+            dm.dmDisplayFrequency = hz;
+            dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+        } else {
+            dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+        }
+        ChangeDisplaySettingsExW(None, Some(&dm), None, CDS_UPDATEREGISTRY | CDS_GLOBAL, None)
+            == DISP_CHANGE_SUCCESSFUL
+    }
+}
+
+/// Apply warm color temperature filter (`pct` 0..=100; 0 = standard 6500K).
+pub fn display_set_warmth(pct: u32) {
+    let p = (pct.min(100) as f32) / 100.0;
+    let g_scale = 1.0 - 0.16 * p;
+    let b_scale = 1.0 - 0.48 * p;
+    let mut ramp = [0u16; 256 * 3];
+    for i in 0..256 {
+        let base = (i * 257) as f32;
+        ramp[i] = base.round().clamp(0.0, 65535.0) as u16;
+        ramp[256 + i] = (base * g_scale).round().clamp(0.0, 65535.0) as u16;
+        ramp[512 + i] = (base * b_scale).round().clamp(0.0, 65535.0) as u16;
+    }
+    unsafe {
+        #[link(name = "gdi32")]
+        extern "system" {
+            fn SetDeviceGammaRamp(hdc: HDC, lp_ramp: *const std::ffi::c_void) -> BOOL;
+        }
+        let hdc = GetDC(None);
+        if !hdc.is_invalid() {
+            let _ = SetDeviceGammaRamp(hdc, ramp.as_ptr() as *const _);
+            let _ = ReleaseDC(None, hdc);
+        }
+    }
+}
+
+/// Switch Windows multi-monitor projection mode (`0 = Solo PC`, `1 = Duplicar`, `2 = Extender`).
+pub fn display_set_projection(mode: u8) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let arg = match mode {
+        0 => "/internal",
+        1 => "/clone",
+        _ => "/extend",
+    };
+    let _ = std::process::Command::new("DisplaySwitch.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .arg(arg)
+        .spawn();
+}
+
+/// Local IPv4 address used for outbound traffic (pure stdlib, instant).
+pub fn network_local_ip() -> String {
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("1.1.1.1:80").is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                return addr.ip().to_string();
+            }
+        }
+    }
+    "Sin IP".to_string()
+}
+
+pub static NET_PING: std::sync::Mutex<(Option<u32>, Vec<u32>)> = std::sync::Mutex::new((None, Vec::new()));
+
+/// Measure TCP connect latency to 1.1.1.1:443 in milliseconds (no child process)
+/// and store it in `NET_PING`, notifying `hwnd` via `WM_WIFI`.
+pub fn network_ping_async(hwnd: isize) {
+    std::thread::spawn(move || {
+        let ms = network_ping_ms();
+        if let Ok(mut guard) = NET_PING.lock() {
+            guard.0 = ms;
+            let val = ms.unwrap_or(0);
+            guard.1.push(val);
+            if guard.1.len() > 8 {
+                guard.1.remove(0);
+            }
+        }
+        wifi_post(hwnd);
+    });
+}
+
+/// Measure TCP connect latency to 1.1.1.1:443 in milliseconds (no child process).
+pub fn network_ping_ms() -> Option<u32> {
+    let addr = std::net::SocketAddr::from(([1, 1, 1, 1], 443));
+    let t0 = std::time::Instant::now();
+    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(800))
+        .ok()
+        .map(|_| (t0.elapsed().as_millis() as u32).max(1))
+}
+
+// ------------------------------------------------------------------ power plans & timeouts
+
+const GUID_SAVER: &str = "a1841308-3541-4fab-bc81-f71556f20b4a";
+const GUID_BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
+const GUID_HIGH: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+
+fn run_powercfg(args: &[&str]) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let out = std::process::Command::new("powercfg.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(args)
+        .output()
+        .ok()?;
+    if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).to_string())
+    } else {
+        None
+    }
+}
+
+/// Returns active Windows power plan index: `0 = Ahorro`, `1 = Normal`, `2 = Max`.
+pub fn power_active_plan() -> u8 {
+    if let Some(out) = run_powercfg(&["/getactivescheme"]) {
+        let lower = out.to_ascii_lowercase();
+        if lower.contains(GUID_SAVER) {
+            return 0;
+        }
+        if lower.contains(GUID_HIGH) {
+            return 2;
+        }
+    }
+    1
+}
+
+/// Switch Windows active power plan (`0 = Ahorro`, `1 = Normal`, `2 = Max`).
+pub fn power_set_plan(plan: u8) {
+    let guid = match plan {
+        0 => GUID_SAVER,
+        2 => GUID_HIGH,
+        _ => GUID_BALANCED,
+    };
+    let _ = run_powercfg(&["/setactive", guid]);
+}
+
+/// Set monitor and sleep timeouts in minutes (`0` = Never) for both AC and DC.
+pub fn power_set_screen_timeout(mins: u32) {
+    let v = mins.to_string();
+    let _ = run_powercfg(&["/change", "monitor-timeout-dc", &v]);
+    let _ = run_powercfg(&["/change", "monitor-timeout-ac", &v]);
+}
+
+pub fn power_set_sleep_timeout(mins: u32) {
+    let v = mins.to_string();
+    let _ = run_powercfg(&["/change", "standby-timeout-dc", &v]);
+    let _ = run_powercfg(&["/change", "standby-timeout-ac", &v]);
 }
 
 #[cfg(test)]

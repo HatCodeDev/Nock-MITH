@@ -171,6 +171,8 @@ pub enum Act {
     SpotifySelectSearchFilter(crate::spotify::SearchFilter),
     SpotifyOpenAlbum(usize),
     SpotifyOpenArtist(usize),
+    SpotifyOpenPlaylist(usize),
+    SpotifyOpenSearchPlaylist(usize),
     SpotifyOpenCurrentAlbum,
     SpotifyOpenCurrentArtist,
     SpotifyDetailBack,
@@ -208,6 +210,37 @@ pub enum Act {
     TodoFocus(usize),
     /// open a Windows Settings page: an index into `SETTINGS_PAGES`
     OpenSettings(usize),
+    /// Controls -> Display custom sub-screen
+    DisplaySub(bool),
+    DisplayBrightnessStep(i32),
+    DisplayToggleDropdown(u8),
+    DisplaySetRes(usize),
+    DisplaySetHz(usize),
+    DisplayToggleNight,
+    DisplayProj(u8),
+    /// Controls -> Sound custom sub-screen
+    SoundSub(bool),
+    SoundVolStep(i32),
+    SoundToggleMute,
+    SoundToggleMic,
+    SoundToggleDeviceDropdown,
+    SoundSetDevice(usize),
+    SoundAppVol(usize, u8),
+    SoundAppMute(usize),
+    /// Controls -> Network custom sub-screen
+    NetSub(bool),
+    NetScan,
+    NetToggleWifi,
+    NetCopyIp,
+    NetPickWifi(usize),
+    NetJoinCommit,
+    NetJoinCancel,
+    /// Controls -> Power & battery custom sub-screen
+    PowerSub(bool),
+    PowerSetPlan(u8),
+    PowerToggleDropdown(u8),
+    PowerSetScreenMin(u32),
+    PowerSetSleepMin(u32),
     /// Apps tab: open the picker / pin the n-th listed app / unpin the n-th pinned app / leave
     AppAdd,
     AppPick(usize),
@@ -376,6 +409,25 @@ pub struct App {
     pub radios: Radios,
     pub brightness: Option<u32>,
     bri_asked: bool,
+    pub controls_display: bool,
+    pub disp_info: sys::DisplayInfo,
+    pub disp_warmth: u32,
+    pub disp_proj: u8,
+    pub disp_dropdown: Option<u8>,
+    pub controls_sound: bool,
+    pub audio_devices: Vec<sys::AudioDevice>,
+    pub audio_apps: Vec<sys::AudioApp>,
+    pub audio_peak: f32,
+    pub sound_dropdown: bool,
+    pub controls_network: bool,
+    pub net_scroll: f32,
+    pub net_ip: String,
+    pub entry_wifi: Option<(String, String)>,
+    pub controls_power: bool,
+    pub power_plan: u8,
+    pub power_screen_min: u32,
+    pub power_sleep_min: u32,
+    pub power_dropdown: Option<u8>,
 
     // clipboard
     pub clips: Vec<String>,
@@ -585,6 +637,25 @@ impl App {
             radios: Radios::default(),
             brightness: None,
             bri_asked: false,
+            controls_display: false,
+            disp_info: sys::DisplayInfo::default(),
+            disp_warmth: 0,
+            disp_proj: 0,
+            disp_dropdown: None,
+            controls_sound: false,
+            audio_devices: Vec::new(),
+            audio_apps: Vec::new(),
+            audio_peak: 0.0,
+            sound_dropdown: false,
+            controls_network: false,
+            net_scroll: 0.0,
+            net_ip: String::new(),
+            entry_wifi: None,
+            controls_power: false,
+            power_plan: 1,
+            power_screen_min: 5,
+            power_sleep_min: 15,
+            power_dropdown: None,
             clips: Vec::new(),
             pins: store::load_pins(),
             shelf: store::load_shelf(),
@@ -1844,6 +1915,7 @@ impl App {
             let n_items = match &self.spotify_state.detail_view {
                 Some(crate::spotify::DetailViewKind::Album { tracks, .. }) => tracks.len(),
                 Some(crate::spotify::DetailViewKind::Artist { top_tracks, albums, .. }) => top_tracks.len() + albums.len() + 1,
+                Some(crate::spotify::DetailViewKind::Playlist { tracks, .. }) => tracks.len(),
                 None => 0,
             };
             let total_h = (n_items as f32 * row_step + 40.0).max(0.0);
@@ -1853,6 +1925,18 @@ impl App {
                 self.spotify_detail_scroll = (self.spotify_detail_scroll + row_step).min(max_scroll);
             } else {
                 self.spotify_detail_scroll = (self.spotify_detail_scroll - row_step).max(0.0);
+            }
+            self.render();
+        } else if self.page == Page::Controls && self.controls_network {
+            let row_step = 30.0;
+            let n_items = sys::WIFI.lock().map(|w| w.nets.len()).unwrap_or(0);
+            let total_h = (n_items as f32 * row_step).max(0.0);
+            let visible_h = 114.0;
+            let max_scroll = (total_h - visible_h).max(0.0);
+            if delta < 0 {
+                self.net_scroll = (self.net_scroll + row_step).min(max_scroll);
+            } else {
+                self.net_scroll = (self.net_scroll - row_step).max(0.0);
             }
             self.render();
         } else if self.page == Page::Media && self.spotify_view == SpotifyView::Current && !self.lyrics_data.synced.is_empty() {
@@ -2012,6 +2096,38 @@ impl App {
                 }
                 self.render();
             }
+            Act::SpotifyOpenPlaylist(idx) => {
+                self.spotify_prev_view = self.spotify_view;
+                self.spotify_view = SpotifyView::Detail;
+                self.spotify_detail_scroll = 0.0;
+                self.spotify_state.detail_loading = true;
+                if idx == 0 {
+                    let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::FetchLikedSongs);
+                } else if let Some(pl) = self.spotify_state.playlists.get(idx - 1) {
+                    let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::FetchPlaylist {
+                        id: pl.id.clone(),
+                        name: pl.name.clone(),
+                        owner: pl.owner.clone(),
+                        uri: pl.uri.clone(),
+                    });
+                }
+                self.render();
+            }
+            Act::SpotifyOpenSearchPlaylist(idx) => {
+                if let Some(pl) = self.spotify_state.search_playlists.get(idx) {
+                    self.spotify_prev_view = self.spotify_view;
+                    self.spotify_view = SpotifyView::Detail;
+                    self.spotify_detail_scroll = 0.0;
+                    self.spotify_state.detail_loading = true;
+                    let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::FetchPlaylist {
+                        id: pl.id.clone(),
+                        name: pl.name.clone(),
+                        owner: pl.owner.clone(),
+                        uri: pl.uri.clone(),
+                    });
+                }
+                self.render();
+            }
             Act::SpotifyPlayPlaylist(idx) => {
                 if idx == 0 {
                     let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::PlayLikedSongs);
@@ -2135,13 +2251,19 @@ impl App {
                 self.render();
             }
             Act::SpotifyPlayDetail => {
-                let ctx_uri = match &self.spotify_state.detail_view {
-                    Some(crate::spotify::DetailViewKind::Album { uri, .. }) => Some(uri.clone()),
-                    Some(crate::spotify::DetailViewKind::Artist { uri, .. }) => Some(uri.clone()),
-                    None => None,
-                };
-                if let Some(uri) = ctx_uri {
-                    let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::PlayContext(uri));
+                match &self.spotify_state.detail_view {
+                    Some(crate::spotify::DetailViewKind::Album { uri, .. })
+                    | Some(crate::spotify::DetailViewKind::Artist { uri, .. }) => {
+                        let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::PlayContext(uri.clone()));
+                    }
+                    Some(crate::spotify::DetailViewKind::Playlist { is_liked, uri, .. }) => {
+                        if *is_liked {
+                            let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::PlayLikedSongs);
+                        } else {
+                            let _ = self.spotify.tx.send(crate::spotify::SpotifyCmd::PlayContext(uri.clone()));
+                        }
+                    }
+                    None => {}
                 }
                 self.render();
             }
@@ -2152,6 +2274,10 @@ impl App {
                     }
                     Some(crate::spotify::DetailViewKind::Artist { top_tracks, uri, .. }) => {
                         top_tracks.get(idx).map(|t| (t.clone(), Some(uri.clone())))
+                    }
+                    Some(crate::spotify::DetailViewKind::Playlist { tracks, uri, .. }) => {
+                        let ctx = if uri.is_empty() { None } else { Some(uri.clone()) };
+                        tracks.get(idx).map(|t| (t.clone(), ctx))
                     }
                     None => None,
                 };
@@ -2474,6 +2600,219 @@ impl App {
                 self.shelf_changed();
             }
             Act::OpenSettings(k) => sys::open(SETTINGS_PAGES[k.min(SETTINGS_PAGES.len() - 1)], ""),
+            Act::DisplaySub(on) => {
+                self.controls_display = on;
+                self.disp_dropdown = None;
+                if on {
+                    self.disp_info = sys::display_query();
+                    self.load_brightness_once();
+                }
+                self.render();
+            }
+            Act::DisplayBrightnessStep(delta) => {
+                let cur = self.brightness.unwrap_or(75) as i32;
+                let next = (cur + delta).clamp(0, 100) as u32;
+                self.brightness = Some(next);
+                sys::brightness_set(next);
+                self.render();
+                self.render_bar();
+            }
+            Act::DisplayToggleDropdown(kind) => {
+                self.disp_dropdown = if self.disp_dropdown == Some(kind) { None } else { Some(kind) };
+                self.render();
+            }
+            Act::DisplaySetRes(idx) => {
+                if let Some(&(nw, nh)) = self.disp_info.resolutions.get(idx) {
+                    if sys::display_set_mode(nw, nh, 0) {
+                        self.disp_info = sys::display_query();
+                    }
+                }
+                self.disp_dropdown = None;
+                self.render();
+            }
+            Act::DisplaySetHz(idx) => {
+                if let Some(&nhz) = self.disp_info.hz_list.get(idx) {
+                    if sys::display_set_mode(self.disp_info.width, self.disp_info.height, nhz) {
+                        self.disp_info = sys::display_query();
+                    }
+                }
+                self.disp_dropdown = None;
+                self.render();
+            }
+            Act::DisplayToggleNight => {
+                self.disp_warmth = if self.disp_warmth > 0 { 0 } else { 65 };
+                sys::display_set_warmth(self.disp_warmth);
+                self.disp_dropdown = None;
+                self.render();
+            }
+            Act::DisplayProj(mode) => {
+                self.disp_proj = mode;
+                self.disp_dropdown = None;
+                sys::display_set_projection(mode);
+                self.render();
+            }
+            Act::SoundSub(on) => {
+                self.controls_sound = on;
+                self.sound_dropdown = false;
+                if on {
+                    self.read_volume();
+                    self.mic_muted = sys::mic_muted();
+                    self.audio_devices = sys::audio_output_devices();
+                    self.audio_apps = sys::audio_active_apps();
+                    self.audio_peak = sys::audio_peak().unwrap_or(0.0);
+                }
+                self.render();
+            }
+            Act::SoundVolStep(delta) => {
+                let cur = (self.volume * 100.0).round() as i32;
+                let next = (cur + delta).clamp(0, 100) as f32 / 100.0;
+                self.volume = next;
+                self.muted = false;
+                sys::set_mute(false);
+                sys::set_volume(next);
+                self.render();
+                self.render_bar();
+            }
+            Act::SoundToggleMute => {
+                self.muted = !self.muted;
+                sys::set_mute(self.muted);
+                self.render();
+                self.render_bar();
+            }
+            Act::SoundToggleMic => {
+                self.mic_muted = sys::toggle_mic_mute();
+                self.render();
+                self.render_bar();
+            }
+            Act::SoundToggleDeviceDropdown => {
+                self.sound_dropdown = !self.sound_dropdown;
+                if self.sound_dropdown {
+                    self.audio_devices = sys::audio_output_devices();
+                }
+                self.render();
+            }
+            Act::SoundSetDevice(idx) => {
+                if let Some(dev) = self.audio_devices.get(idx).cloned() {
+                    if sys::audio_set_default_device(&dev.id) {
+                        self.audio_devices = sys::audio_output_devices();
+                        self.audio_apps = sys::audio_active_apps();
+                        self.read_volume();
+                    }
+                }
+                self.sound_dropdown = false;
+                self.render();
+                self.render_bar();
+            }
+            Act::SoundAppVol(idx, pct) => {
+                if let Some(app) = self.audio_apps.get_mut(idx) {
+                    let v = (pct.min(100) as f32) / 100.0;
+                    app.volume = v;
+                    app.muted = false;
+                    sys::audio_set_app_mute(app.pid, false);
+                    sys::audio_set_app_volume(app.pid, v);
+                    self.render();
+                }
+            }
+            Act::SoundAppMute(idx) => {
+                if let Some(app) = self.audio_apps.get_mut(idx) {
+                    app.muted = !app.muted;
+                    sys::audio_set_app_mute(app.pid, app.muted);
+                    self.render();
+                }
+            }
+            Act::NetSub(on) => {
+                self.controls_network = on;
+                self.net_scroll = 0.0;
+                if !on {
+                    self.finish_entry(false, false);
+                } else {
+                    self.net_ip = sys::network_local_ip();
+                    sys::wifi_scan_async(self.hwnd.0 as isize);
+                    sys::network_ping_async(self.hwnd.0 as isize);
+                }
+                self.render();
+            }
+            Act::NetScan => {
+                self.net_ip = sys::network_local_ip();
+                sys::wifi_scan_async(self.hwnd.0 as isize);
+                sys::network_ping_async(self.hwnd.0 as isize);
+                self.render();
+            }
+            Act::NetToggleWifi => {
+                let target = !self.radios.wifi.unwrap_or(false);
+                self.radios.wifi = Some(target);
+                let _ = self.radio.tx.send(radio::Req::Toggle(radio::Kind::Wifi));
+                self.render();
+                self.render_bar();
+            }
+            Act::NetCopyIp => {
+                if !self.net_ip.is_empty() {
+                    sys::set_clipboard_text(self.hwnd, &self.net_ip);
+                    self.buddy_say("IP copiada", 2000);
+                }
+            }
+            Act::NetPickWifi(idx) => {
+                let (net, connected) = sys::WIFI
+                    .lock()
+                    .ok()
+                    .map(|w| (w.nets.get(idx).cloned(), w.connected.clone()))
+                    .unwrap_or((None, None));
+                if let Some(net) = net {
+                    let is_conn = connected.as_deref() == Some(&net.ssid);
+                    if is_conn {
+                        // already connected
+                    } else if net.saved {
+                        sys::wifi_connect_async(self.hwnd.0 as isize, Some(net.ssid));
+                    } else if net.auth.eq_ignore_ascii_case("open") {
+                        sys::wifi_join_new_async(self.hwnd.0 as isize, net.ssid, net.auth, None);
+                    } else if sys::wifi_auth_supported(&net.auth) {
+                        self.entry_wifi = Some((net.ssid, net.auth));
+                        self.start_entry();
+                        self.entering = Some(Vec::new());
+                    } else {
+                        sys::open("ms-settings:network-wifi", "");
+                    }
+                    self.render();
+                }
+            }
+            Act::NetJoinCommit => {
+                self.finish_entry(true, true);
+                self.render();
+            }
+            Act::NetJoinCancel => {
+                self.finish_entry(false, true);
+                self.render();
+            }
+            Act::PowerSub(on) => {
+                self.controls_power = on;
+                self.power_dropdown = None;
+                if on {
+                    self.power_plan = sys::power_active_plan();
+                }
+                self.render();
+            }
+            Act::PowerSetPlan(plan) => {
+                self.power_plan = plan;
+                self.power_dropdown = None;
+                sys::power_set_plan(plan);
+                self.render();
+            }
+            Act::PowerToggleDropdown(kind) => {
+                self.power_dropdown = if self.power_dropdown == Some(kind) { None } else { Some(kind) };
+                self.render();
+            }
+            Act::PowerSetScreenMin(m) => {
+                self.power_screen_min = m;
+                self.power_dropdown = None;
+                sys::power_set_screen_timeout(m);
+                self.render();
+            }
+            Act::PowerSetSleepMin(m) => {
+                self.power_sleep_min = m;
+                self.power_dropdown = None;
+                sys::power_set_sleep_timeout(m);
+                self.render();
+            }
             Act::PowerRestart => self.power_press(1),
             Act::PowerShutdown => self.power_press(2),
             Act::GameClick => self.hub.click(),
@@ -2536,6 +2875,12 @@ impl App {
                         let k = (dt * 12.0).min(1.0);
                         self.lyrics_scroll += (self.lyrics_target_scroll - self.lyrics_scroll) * k;
                     }
+                }
+            }
+            Page::Controls => {
+                if self.controls_sound {
+                    let p = sys::audio_peak().unwrap_or(0.0);
+                    self.audio_peak = self.audio_peak * 0.45 + p * 0.55;
                 }
             }
             Page::Stats => {
@@ -2660,6 +3005,21 @@ impl App {
         self.make_activatable(false);
         let timer = std::mem::take(&mut self.entry_timer);
         let search = std::mem::take(&mut self.entry_search);
+        let wifi = self.entry_wifi.take();
+        if let Some((ssid, auth)) = wifi {
+            if commit {
+                let key = String::from_utf16_lossy(&buf).trim().to_string();
+                if !key.is_empty() {
+                    sys::wifi_join_new_async(self.hwnd.0 as isize, ssid, auth, Some(key));
+                }
+            }
+            if refocus && !self.prev_fg.0.is_null() {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(self.prev_fg);
+                }
+            }
+            return;
+        }
         if search && !commit {
             // Esc drops the filter; Enter keeps it
             if self.page == Page::Apps {
